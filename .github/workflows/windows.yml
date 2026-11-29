@@ -1,0 +1,46 @@
+# Builds and tests the Windows side on every push and pull request. The kill switch, Absolute,
+# core unpacking and the console pipe have Windows-only code and tests that the Linux check never
+# compiles. Nothing here changes a network or installs a core: the tests only build rules and
+# configs in memory, and the console test uses a private local pipe.
+name: Windows check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    defaults:
+      run:
+        # bash stops at the first failing command; PowerShell would report only the last one.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      # The app embeds the built interface, so it has to exist before the Rust crate compiles.
+      - name: Build the interface
+        run: |
+          npm ci --no-audit
+          npm run build
+
+      - name: Test the app and the console tool
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/cli/Cargo.toml
+
+      # The real console tool against the real pipe, with canned answers instead of the app.
+      - name: Test the console tool over its pipe
+        run: |
+          cargo build --locked --manifest-path src-tauri/cli/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_console_tool_talks_to_the_pipe
