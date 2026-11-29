@@ -20,6 +20,7 @@ mod helper;
 mod helper_protocol;
 mod ipc;
 mod netinfo;
+mod bridge;
 mod parser;
 mod platform;
 mod probe;
@@ -30,6 +31,7 @@ mod subscription;
 mod tray;
 mod tun;
 mod xray;
+mod zip_import;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -79,6 +81,8 @@ pub(crate) struct AppState {
     store: Mutex<Store>,
     core: Mutex<Core>,
     link: Mutex<Option<Link>>,
+    confirmed_server: Mutex<Option<connection::ConfirmedServer>>,
+    prepared_absolute_server: Mutex<Option<connection::ConfirmedServer>>,
     /// Bumped whenever a connection is replaced or stopped; supervisors exit when it changes.
     generation: AtomicU64,
     /// The kill switch is holding the internet blocked after the connection gave up.
@@ -172,6 +176,16 @@ async fn import_links(app: AppHandle, text: String, group_id: String, new_group_
     blocking(app, move |_, state| import_into(state, &text, &group_id, new_group_name.as_deref())).await?
 }
 
+#[tauri::command]
+async fn read_config_archive(app: AppHandle, base64: String) -> Result<zip_import::Preview, String> {
+    static PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = PREVIEW.try_acquire().map_err(|_| "Another ZIP is being processed.")?;
+    blocking(app, move |_, _| {
+        let _permit = permit;
+        zip_import::read_base64(&base64)
+    }).await?
+}
+
 pub(crate) fn add_links(state: &AppState, text: &str, group_id: &str) -> Result<ImportResult, String> {
     import_into(state, text, group_id, None)
 }
@@ -229,10 +243,20 @@ fn delete_profile(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn update_profile(state: State<AppState>, id: String, name: Option<String>, starred: Option<bool>) -> Result<(), String> {
+fn update_profile(state: State<AppState>, id: String, name: Option<String>, starred: Option<bool>, absolute_entry_ip: Option<String>) -> Result<(), String> {
     let name = name.as_deref().map(clean_name).transpose()?;
+    let absolute_entry_ip = absolute_entry_ip.as_deref().map(connection::parse_absolute_entry_ip).transpose()?;
     edit_library(&state, |store| {
         let profile = store.profiles.iter_mut().find(|p| p.id == id).ok_or("Server no longer exists.")?;
+        if let Some(ip) = absolute_entry_ip {
+            if ip.is_some() {
+                if !cfg!(windows) || profile.address.parse::<std::net::IpAddr>().is_ok() {
+                    return Err("Absolute entry IP requires a Windows profile with a hostname.".into());
+                }
+                absolute::validate_profile(&profile.validated()?)?;
+            }
+            profile.library.absolute_entry_ip = ip;
+        }
         if let Some(name) = name {
             profile.name = name;
             profile.library.custom_name = true;
@@ -489,7 +513,7 @@ async fn subscription_updater(app: AppHandle) {
     }
 }
 
-/// When connected, subscription downloads go through the connection, always to the server
+/// When connected, diagnostic and subscription requests go through the connection, always to the server
 /// (split tunnel rules don't apply to Phi2ray's own requests).
 fn proxy_port(state: &AppState) -> Result<Option<probe::LocalProxy>, String> {
     if let Some(proxy) = connection::internal_proxy(state) { return Ok(Some(proxy)); }
@@ -500,25 +524,38 @@ fn proxy_port(state: &AppState) -> Result<Option<probe::LocalProxy>, String> {
     Ok(None)
 }
 
-async fn fetch_subscription(app: &AppHandle, url: &str) -> Result<subscription::Fetched, String> {
-    enum Fetch {
-        Direct(subscription::Fetched),
-        Proxied(String, probe::LocalProxy),
+async fn with_connection_route<T, F>(
+    app: AppHandle,
+    request: impl FnOnce(Option<probe::LocalProxy>) -> F + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    enum Routed<T, F> {
+        Direct(T),
+        Proxied(F),
     }
-    let url = url.to_owned();
     // Keep idle-only direct requests inside the same guard used to change the connection.
     // An already-proxied request can finish independently and never falls back to direct.
-    let fetch = blocking(app.clone(), move |_, state| {
+    let routed = blocking(app, move |_, state| {
         let _idle = state.switching.try_lock().map_err(|_| "Wait until the connection is ready.".to_string())?;
         match proxy_port(state)? {
-            Some(proxy) => Ok(Fetch::Proxied(url, proxy)),
-            None => tauri::async_runtime::block_on(subscription::fetch(&url, None)).map(Fetch::Direct),
+            Some(proxy) => Ok(Routed::Proxied(request(Some(proxy)))),
+            None => tauri::async_runtime::block_on(request(None)).map(Routed::Direct),
         }
     }).await??;
-    match fetch {
-        Fetch::Direct(fetched) => Ok(fetched),
-        Fetch::Proxied(url, proxy) => subscription::fetch(&url, Some(&proxy)).await,
+    match routed {
+        Routed::Direct(result) => Ok(result),
+        Routed::Proxied(request) => request.await,
     }
+}
+
+async fn fetch_subscription(app: &AppHandle, url: &str) -> Result<subscription::Fetched, String> {
+    let url = url.to_owned();
+    with_connection_route(app.clone(), move |proxy| async move {
+        subscription::fetch(&url, proxy.as_ref()).await
+    }).await
 }
 
 // ---------- Settings ----------
@@ -568,6 +605,7 @@ pub(crate) fn edit_settings(
     if absolute_changed || release_absolute || (settings.absolute_mode && previous.absolute_timezone != settings.absolute_timezone) {
         if settings.absolute_mode {
             platform::elevate()?;
+            connection::prepare_absolute_entry(state, &settings);
             if let Err(e) = connection::absolute_barrier(state, &settings, false)
                 .map(|_| {
                     connection::teardown(state);
@@ -651,23 +689,25 @@ fn apply_window_settings(app: &AppHandle, settings: &Settings) {
 #[tauri::command]
 async fn ping_dns(app: AppHandle, servers: Vec<String>) -> Result<Vec<Option<u32>>, String> {
     static DNS_BATCH: Semaphore = Semaphore::const_new(1);
-    let batch_guard = Arc::new(DNS_BATCH.try_acquire().map_err(|_| "A DNS test is already in progress.")?);
     if servers.len() > 16 { return Err("A DNS test accepts up to 16 servers.".into()); }
-    let state = app.state::<AppState>();
-    let proxy = proxy_port(&state)?;
-    let mut results = Vec::with_capacity(servers.len());
-    for batch in servers.chunks(4) {
-        let tasks: Vec<_> = batch.iter().map(|server| {
-            let (server, proxy) = (server.clone(), proxy.clone());
-            let guard = batch_guard.clone();
-            tauri::async_runtime::spawn(async move {
-                let _guard = guard;
-                dns::ping(&server, proxy.as_ref()).await.ok().flatten()
-            })
-        }).collect();
-        for task in tasks { results.push(task.await.ok().flatten()); }
-    }
-    Ok(results)
+    let batch_guard = DNS_BATCH.try_acquire().map_err(|_| "A DNS test is already in progress.")?;
+    with_connection_route(app, move |proxy| async move {
+        let _batch_guard = batch_guard;
+        let mut results = vec![None; servers.len()];
+        let mut tasks = tokio::task::JoinSet::new();
+        for (offset, batch) in servers.chunks(4).enumerate() {
+            for (index, server) in batch.iter().enumerate() {
+                let (server, proxy) = (server.clone(), proxy.clone());
+                tasks.spawn(async move {
+                    (offset * 4 + index, dns::ping(&server, proxy.as_ref()).await.ok().flatten())
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                if let Ok((index, latency)) = result { results[index] = latency; }
+            }
+        }
+        Ok(results)
+    }).await
 }
 
 /// Disconnects (restoring the network) and exits.
@@ -845,9 +885,10 @@ pub(crate) async fn run_delay_tests(
                         xray::push_log(&app.state::<AppState>().logs, format!("[app] {error}"));
                         None
                     }
-                    Ok(p) if p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err() => {
+                    Ok(p) if p.uses_bridge()
+                        || (p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err()) => {
                     blocking(app.clone(), move |_, state| {
-                        connection::resolve_server(state, &p.address, p.port).map(|ip| connection::pin_address(&p, ip))
+                            connection::resolve_profile_server(state, &p).map(|ip| connection::pin_address(&p, ip))
                     }).await.ok().and_then(Result::ok)
                     }
                     Ok(p) => Some(p),
@@ -1049,6 +1090,8 @@ pub fn run() {
                 store: Mutex::new(store),
                 core: Mutex::new(Core::new(logs.clone())),
                 link: Mutex::new(None),
+                confirmed_server: Mutex::new(None),
+                prepared_absolute_server: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 blocked: AtomicBool::new(blocked),
                 logs,
@@ -1094,6 +1137,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             import_links,
+            read_config_archive,
             update_profile,
             move_library_item,
             set_group_sort,

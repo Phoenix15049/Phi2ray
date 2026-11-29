@@ -40,6 +40,16 @@ So I wrote my own. [Xray-core](https://github.com/XTLS/Xray-core) handles the pr
 [sing-box](https://github.com/SagerNet/sing-box) the VPN adapter. Phi2ray is the small Rust app in
 between that sets them up safely, watches them, and stays out of your way.
 
+## What's new in 0.2.4
+
+- Import OpenVPN profiles, supported sing-box outbounds and chains, OpenConnect endpoints,
+  MASQUE Xray outbounds and ZIP bundles.
+- File import keeps the supported entries of a mixed selection and explains skipped formats.
+- Console disable cancels pending requests. Windows Console response I/O has a deadline,
+  and direct DNS tests are synchronized with connection switching.
+- Preserves damaged proxy recovery files, escapes control characters in logs, and reuses
+  the traffic counter's HTTP client.
+
 ## What's new in 0.2.3
 
 - Absolute applies Windows location protection before connecting and offers an optional
@@ -123,7 +133,7 @@ helper. The system asks for permission when the helper starts.
 
 ## First steps
 
-1. Click **Add**, then paste a link, Xray JSON, a WireGuard config or your subscription URL.
+1. Click **Add** and paste a server link or subscription URL, or choose a config file.
 2. Press the power button.
 
 With an empty list, the power button opens **Add** and offers a supported clipboard config,
@@ -131,31 +141,72 @@ just like the **Add** button.
 
 ## What you get
 
-**Connecting**
+### Supported formats
 
 - `vless://`, `vmess://`, `trojan://` and `ss://` links, plus base64 lists, with REALITY, XHTTP,
   WebSocket, gRPC, HTTPUpgrade and TLS.
 - Standard `socks5://` and `socks://` links, with optional username/password. Plain SOCKS5
   is unencrypted and is rejected by Absolute.
-- Xray JSON exports and standalone outbounds (VLESS, VMess, Trojan, Shadowsocks, HTTP, SOCKS and WireGuard),
+- `http-proxy://` and `https-proxy://` links, with optional credentials. HTTP(S) web
+  URLs go to **Subscription**.
+- Hysteria 2 links (`hysteria2://`, `hy2://`) and native Xray v2 Hysteria outbounds with
+  verified TLS, one UDP port, and optional certificate pin. Single-port links using Salamander
+  go through sing-box. Port hopping is unsupported.
+- Xray JSON exports and standalone outbounds (VLESS, VMess, Trojan, Shadowsocks, HTTP, SOCKS,
+  Hysteria 2, WireGuard and MASQUE CONNECT-IP),
   including JSON arrays and base64 JSON subscriptions. XHTTP extra/download settings, VLESS
   encryption and TLS certificate pins are preserved. Paste JSON in **Add → Links**.
 - Subscriptions that refresh by themselves and show your remaining data and days.
 - Three modes: **VPN** for the whole system, **System proxy** for apps that follow the system's
-  proxy settings, and **Proxy only** if you'd rather point apps at it yourself.
+  proxy settings, and **Proxy only** if you'd rather point apps at it yourself. System proxy's
+  HTTP listener is usable by other local accounts. VPN or Proxy only with credentials keep the
+  proxy endpoints private on shared computers.
 - A real test: it sends a request through each server, so a server that's up but not working
   shows as failed. Unsafe servers get a small ⚠.
 - **Connection timeout** defaults to Automatic. Choose 5–120 seconds to require a successful
   response from the configured test URL through the private proxy before opening user routes.
   The timer starts when the local proxy is ready. Automatic keeps the background health checks.
+  In Automatic, sing-box bridge profiles wait up to 20 seconds for their first successful probe.
 
-JSON imports take the proxy outbound; Phi2ray manages listeners, DNS, logging and routing itself.
-Chained/reverse proxies, external certificate files and transports removed from the bundled Xray
-are rejected explicitly. The bundled core requires verified TLS; self-signed servers need a
-`pinnedPeerCertSha256` pin instead of `allowInsecure`. Sing-box/Clash JSON or YAML, Hysteria2 and
-TUIC are not supported by this importer.
+Phi2ray builds its own listeners, DNS, logs and routes from the imported connection settings.
+Xray `proxySettings` chains, reverse proxies and external certificate files are unsupported.
+Use a trusted certificate or `pinnedPeerCertSha256` for Xray servers. MASQUE accepts Xray JSON
+with verified TLS and HTTP/2 or HTTP/3.
 
-**WireGuard, TunSafe and other clients' files**
+### sing-box profiles
+
+| Protocol | Import format |
+| --- | --- |
+| TUIC v5, AnyTLS, Hysteria 1 | `tuic://`, `anytls://`, `hysteria://` and JSON |
+| Hysteria 2 | JSON and single-port Salamander links |
+| NaïveProxy | `naive+https://`, `naive+quic://` and JSON with a system-trusted certificate |
+| SSH | JSON with a pinned `host_key` and a password or inline private key. `ssh://` links support password and a URL-encoded `host_key`. |
+| Snell | JSON for v4 and v6 |
+| ShadowTLS 3 | JSON chain with a Shadowsocks outbound using the ShadowTLS hop as its `detour` |
+| SOCKS5, HTTP(S), Shadowsocks, VLESS, VMess, Trojan | JSON subset for the bundled core. VLESS, VMess and Trojan require TLS in this importer. |
+| OpenConnect | A single userspace endpoint in JSON with password or session cookie and verified TLS |
+
+Paste an outbound or an export containing one proxy path in **Add → Links**. For a chain of up
+to four outbounds, use `route.final` to select the exit and connect the hops with `detour`.
+Use literal IPs for inner hops and set TLS `server_name` to keep certificate verification.
+Use the app's own settings for routes and DNS. Profiles run in ordinary VPN and proxy modes.
+Absolute still requires a compatible Xray profile.
+
+Mieru, TrustTunnel, AmneziaWG, DNSTT, VayDNS, MasterDNS and XDRIVE are unsupported. Imports
+cannot start a new executable or apply a full provider configuration as-is.
+
+### Config files and archives
+
+- OpenVPN `.ovpn` support covers single-server TCP/UDP TLS client profiles with inline trusted
+  CA certificates or SHA-256 certificate pins, optional inline client certificates and keys,
+  and inline username/password. The bundled sing-box endpoint runs in userspace with Phi2ray's
+  routing. VPN, System proxy and Proxy only modes can use it. Absolute requires another protocol.
+  Hostnames sent to the endpoint use Cloudflare DoH through the OpenVPN connection. External
+  files, scripts, plugins and unrecognised directives are rejected. System routing and DNS
+  options from the profile or peer are ignored.
+- Choose or drop a ZIP of supported config files. Extraction stays in memory, with up to 128
+  entries and an 8 MiB archive and expanded-data limit. Supported entries are available for
+  import while unsupported entries are reported. Nested archives and symlinks are skipped.
 
 - Paste or choose a standard WireGuard or compatible TunSafe `.conf` under **Add → Links**.
   Single-peer UDP client configs support IPv4/IPv6 addresses, AllowedIPs, DNS IPs, MTU,
@@ -166,16 +217,17 @@ TUIC are not supported by this importer.
   reachable through that peer. To reach a private subnet through WireGuard in VPN mode,
   turn off **Local network outside the VPN**.
   Absolute requires a full IPv4 route.
-- For NPV/NapsternetV use a supported standard share link, Xray JSON or WireGuard export
-  from the provider. Phi2ray recognises protected `.npvs` files, including version 5
-  protection modes. To import their servers, ask the provider for a standard export or
-  a standard subscription URL.
-- The file picker and drag-and-drop recognise OpenVPN (`.ovpn`), DarkTunnel (`.dark`),
-  HTTP Custom (`.hc`), HTTP Injector (`.ehi`), SocksHTTP (`.sks`) and NetMod (`.nm`). Native
-  containers get a format-specific message. OpenVPN profiles need an OpenVPN client. For the
-  other clients, choose a standard share link or Xray JSON export from the provider.
+- Open NPV/NapsternetV exports with the `NPVO1` header can be imported as `.npvs` files,
+  including inside ZIP. Supported entries include VLESS, VMess, Trojan, Shadowsocks and
+  compatible embedded Xray JSON. Entries with creator restrictions are skipped with an error.
+  For encrypted `NPVS` files, request an open NPV export, a standard link or compatible JSON
+  from the provider. [NPV format reference](https://github.com/TheLouisMahdi/npvt-terminal-converter/blob/main/docs/NPVS.md)
+- The file picker and drag-and-drop recognise DarkTunnel (`.dark`), HTTP Custom (`.hc`),
+  HTTP Injector (`.ehi`), SocksHTTP (`.sks`) and NetMod (`.nm`). These app-specific containers
+  require a supported standard export from the original app or the provider. The import dialog
+  identifies the format and shows available alternatives.
 
-**Not leaking**
+### Connection protection
 
 - **Absolute (Windows).** An optional strict mode in Settings → Protection with its own status
   badge. It rejects profiles marked unencrypted or unverified, requires whole-system VPN and
@@ -186,7 +238,9 @@ TUIC are not supported by this importer.
   adjustment before the first connection. It immediately tries the selected server, or the first
   server if none is selected. An opted-in Chrome/Edge policy also blocks geolocation by default.
   Site exceptions managed by your organisation can take precedence. The timezone follows
-  the exit (or an explicit IANA override), with DST handled by Windows. Turning Absolute off
+  the exit, with DST handled by Windows. If detection fails, choose a destination timezone
+  in Settings → Protection → Absolute and reconnect. Search the list by city or current GMT
+  offset. Turning Absolute off
   restores the saved Windows and opted-in browser policies. Disconnecting alone keeps the
   network and Location blocked. A separate recovery process retries restoration after an app crash;
   power loss may require recovery on the next launch. Absolute firewall rules persist across
@@ -320,14 +374,14 @@ Run these commands from the final commit on `main` after the trial build succeed
 
 ```bash
 node scripts/check-release-version.mjs
-git tag -a v0.2.3 -m "Phi2ray 0.2.3"
-git push origin refs/tags/v0.2.3
+git tag -a v0.2.4 -m "Phi2ray 0.2.4"
+git push origin refs/tags/v0.2.4
 ```
 
 If a failed run already used the tag and no release was published, check which tag object and
-commit the remote currently points to with `git ls-remote origin "refs/tags/v0.2.3*"`. From
-the corrected commit, recreate the local tag with `git tag -fa v0.2.3 -m "Phi2ray 0.2.3"`.
-Push the ref with `git push --force-with-lease=refs/tags/v0.2.3:OLD_TAG_OBJECT origin refs/tags/v0.2.3`,
+commit the remote currently points to with `git ls-remote origin "refs/tags/v0.2.4*"`. From
+the corrected commit, recreate the local tag with `git tag -fa v0.2.4 -m "Phi2ray 0.2.4"`.
+Push the ref with `git push --force-with-lease=refs/tags/v0.2.4:OLD_TAG_OBJECT origin refs/tags/v0.2.4`,
 replacing `OLD_TAG_OBJECT` with the hash from the row without `^{}`. Re-running the old
 workflow would build the old commit.
 
@@ -347,7 +401,7 @@ release notes or verify its build attestation.
 gh attestation verify <file> -R Phoenix15049/Phi2ray
 ```
 
-For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.3-windows-x64.exe`
+For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.4-windows-x64.exe`
 in PowerShell. Check for `Valid` and compare the certificate's subject with the expected publisher.
 
 ## Things people ask

@@ -36,6 +36,7 @@ struct Link {
     core_uid: AtomicU32,
     xray: AtomicBool,
     tun: AtomicBool,
+    bridge: AtomicBool,
     gone: AtomicBool,
     /// What the helper said on stderr, for when it couldn't start.
     complaint: Mutex<String>,
@@ -102,6 +103,7 @@ pub fn ensure() -> Result<(), String> {
         core_uid: AtomicU32::new(0),
         xray: AtomicBool::new(false),
         tun: AtomicBool::new(false),
+        bridge: AtomicBool::new(false),
         gone: AtomicBool::new(false),
         complaint: Mutex::new(String::new()),
     });
@@ -157,6 +159,7 @@ impl Link {
         self.gone.store(true, Ordering::SeqCst);
         self.xray.store(false, Ordering::SeqCst);
         self.tun.store(false, Ordering::SeqCst);
+        self.bridge.store(false, Ordering::SeqCst);
         self.pending.lock().unwrap().clear();
     }
 
@@ -164,6 +167,7 @@ impl Link {
         match core {
             Core::Xray => &self.xray,
             Core::Tun => &self.tun,
+            Core::Bridge => &self.bridge,
         }
     }
 
@@ -226,6 +230,32 @@ pub fn start_tun(config: &str) -> Result<(), String> {
     expect_done(link.call(Command::StartTun { config: config.to_string() }, CALL_TIMEOUT)?)?;
     link.tun.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+pub fn start_bridge(config: String, port: u16) -> Result<(), String> {
+    let link = require()?;
+    link.bridge.store(false, Ordering::SeqCst);
+    match link.call(Command::StartBridge { config, port, test: false }, CALL_TIMEOUT)? {
+        Outcome::PortTaken { port } => Err(format!("{PORT_TAKEN} {port} is being used by another program.")),
+        outcome => {
+            expect_done(outcome)?;
+            link.bridge.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+}
+
+pub fn start_bridge_test(config: String, port: u16) -> Option<u64> {
+    match link()?.call(Command::StartBridge { config, port, test: true }, CALL_TIMEOUT) {
+        Ok(Outcome::Test { test }) => Some(test),
+        _ => None,
+    }
+}
+
+pub fn verify_bridge_listener(port: u16) -> bool {
+    require().and_then(|link| {
+        expect_done(link.call(Command::VerifyBridgeListener { port }, Duration::from_secs(2))?)
+    }).is_ok()
 }
 
 pub fn stop(core: Core) {

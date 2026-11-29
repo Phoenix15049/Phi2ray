@@ -2822,6 +2822,7 @@ select {
   font-size: 11.5px;
 }
 .absolute-current { grid-template-columns: 1fr auto; }
+.absolute-zone .select { width: 100%; min-width: 0; max-width: 100%; }
 .absolute-current bdi { overflow-wrap: anywhere; }
 .absolute-details { border-top: 1px solid var(--line); padding-top: 9px; color: var(--text-2); font-size: 11.5px; }
 .absolute-details summary, .blocklists summary { cursor: pointer; }

@@ -18,7 +18,7 @@
 //!   to the cores, and no reply carries a password or server credentials.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::connection::{self, LinkState, ADMIN_REQUIRED};
 use crate::ipc::{
-    AddView, Command, DelayView, GroupView, LogsView, Reply, Request, ServerView, StatusView, UpdateView, VERSION,
+    AddView, Command, DelayView, GroupView, LogsView, Reply, Request, ServerView, StatusView, UpdateView, MAX_REQUEST, VERSION,
 };
 use crate::store::{Mode, Settings, Store, DEFAULT_GROUP};
 use crate::{tray, AppState};
@@ -87,7 +87,7 @@ pub fn startup(app: &AppHandle) {
 fn listen(app: &AppHandle) -> Result<(), String> {
     let (a, b, c) = (app.clone(), app.clone(), app.clone());
     pipe::start(pipe::Hooks {
-        handle: Box::new(move |request, send| handle(&a, request, send)),
+        handle: Box::new(move |request, stopped, send| handle(&a, request, stopped, send)),
         quit: Box::new(move || b.exit(0)),
         log: Box::new(move |line| connection::log(&c.state::<AppState>(), line)),
     })
@@ -104,7 +104,7 @@ fn bin_dir(state: &AppState) -> Option<PathBuf> {
 
 /// Reads one request and answers it. `send` writes one reply line to the tool.
 /// Returns true if the app should quit once the answer is delivered.
-fn handle(app: &AppHandle, request: &[u8], send: &mut dyn FnMut(&Reply)) -> bool {
+fn handle(app: &AppHandle, request: &[u8], stopped: &AtomicBool, send: &mut dyn FnMut(&Reply)) -> bool {
     let request: Request = match serde_json::from_slice(request) {
         Ok(r) => r,
         Err(_) => {
@@ -116,6 +116,11 @@ fn handle(app: &AppHandle, request: &[u8], send: &mut dyn FnMut(&Reply)) -> bool
         send(&Reply::Failed {
             error: "This phi2ray command belongs to a different version of the app. Turn console control off and on again in Settings.".into(),
         });
+        return false;
+    }
+    // Admission is the last step after decoding. Off revokes the listener's epoch but
+    // lets commands already admitted finish, so it does not interrupt a network change.
+    if stopped.load(Ordering::Acquire) {
         return false;
     }
     let quit = matches!(request.command, Command::Quit);
@@ -459,11 +464,21 @@ fn update(app: &AppHandle, state: &AppState, group: Option<String>, progress: &m
 
 // ---------- The pipe ----------
 
+/// Append just this chunk of the first line. Never grow past the protocol limit.
+fn append_request(data: &mut Vec<u8>, bytes: &[u8]) -> Option<bool> {
+    let end = bytes.iter().position(|&b| b == b'\n');
+    let line = &bytes[..end.unwrap_or(bytes.len())];
+    if data.len() + line.len() > MAX_REQUEST {
+        return None;
+    }
+    data.extend_from_slice(line);
+    Some(end.is_some())
+}
+
 #[cfg(windows)]
 mod pipe {
-    use std::fs::File;
-    use std::io::{Read, Write};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::io::{self, ErrorKind};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -471,24 +486,28 @@ mod pipe {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_BYTE,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 
-    use crate::ipc::{Reply, MAX_REQUEST};
+    use super::append_request;
+    use crate::ipc::Reply;
 
     /// Answers one request through the given sender; true if the app should then quit.
-    pub type Handler = Box<dyn Fn(&[u8], &mut dyn FnMut(&Reply)) -> bool + Send + Sync>;
+    pub type Handler = Box<dyn Fn(&[u8], &AtomicBool, &mut dyn FnMut(&Reply)) -> bool + Send + Sync>;
 
     /// What the pipe does with requests, kept apart from the app so it can be tested alone.
     pub struct Hooks {
@@ -499,19 +518,50 @@ mod pipe {
 
     /// What the account running Phi2ray may do with the pipe (see `security`).
     const CLIENT_ACCESS: u32 = 0x120083;
-    /// Requests handled at once; more get a "busy" answer instead of a thread each.
+    /// Requests handled at once; any additional clients are disconnected.
     const MAX_CLIENTS: usize = 4;
     /// A tool that connects but doesn't send its request in time is dropped.
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+    const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
     const BUFFER: u32 = 64 * 1024;
 
     struct Listening {
-        name: String,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Stop>,
+    }
+
+    struct Stop {
+        stopped: AtomicBool,
+        event: OwnedHandle,
+    }
+
+    impl Stop {
+        fn new() -> io::Result<Self> {
+            Ok(Self { stopped: AtomicBool::new(false), event: event()? })
+        }
+
+        fn cancel(&self) {
+            self.stopped.store(true, Ordering::Release);
+            unsafe { SetEvent(self.event.as_raw_handle() as HANDLE) };
+        }
     }
 
     static LISTENING: Mutex<Option<Listening>> = Mutex::new(None);
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Worker;
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn event() -> io::Result<OwnedHandle> {
+        let handle = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
+    }
 
     /// A pipe handle, closed on drop. Raw handles aren't Send, but a pipe can be used from any
     /// thread.
@@ -565,7 +615,7 @@ mod pipe {
         };
         // The first instance must be new: if another program already holds the name, it fails
         // instead of joining that program's pipe.
-        let flags = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        let flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
         let handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
@@ -603,41 +653,43 @@ mod pipe {
             first = create(&wide, true, &security);
         }
         let first = first.map_err(|e| format!("cannot listen for console commands: {e}"))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().map_err(|e| format!("cannot listen for console commands: {e}"))?);
+        let io_event = event().map_err(|e| format!("cannot listen for console commands: {e}"))?;
         let flag = stop.clone();
-        thread::spawn(move || accept(Arc::new(hooks), wide, security, first, flag));
-        *listening = Some(Listening { name, stop });
+        thread::spawn(move || accept(Arc::new(hooks), wide, security, first, flag, io_event));
+        *listening = Some(Listening { stop });
         Ok(())
     }
 
     pub fn stop() {
-        let Some(listening) = LISTENING.lock().unwrap().take() else { return };
-        listening.stop.store(true, Ordering::SeqCst);
-        // Wake the waiting thread by connecting once; it sees the flag and closes the pipe.
-        let wide: Vec<u16> = listening.name.encode_utf16().chain(Some(0)).collect();
-        let handle = unsafe {
-            CreateFileW(wide.as_ptr(), CLIENT_ACCESS, 0, std::ptr::null(), OPEN_EXISTING, 0, null_mut())
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            unsafe { CloseHandle(handle) };
+        let mut listening = LISTENING.lock().unwrap();
+        if let Some(current) = listening.take() {
+            current.stop.cancel();
         }
     }
 
     /// Hands each connection to its own thread. A new instance is always created before the
     /// connected one is handed off, so the name is never free for another program to take.
-    fn accept(hooks: Arc<Hooks>, name: Vec<u16>, security: Security, first: Pipe, stop: Arc<AtomicBool>) {
+    fn accept(hooks: Arc<Hooks>, name: Vec<u16>, security: Security, first: Pipe, stop: Arc<Stop>, io_event: OwnedHandle) {
         let mut listening = first;
         loop {
-            let connected = unsafe { ConnectNamedPipe(listening.0, null_mut()) } != 0
-                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-            if stop.load(Ordering::SeqCst) {
+            let result = transfer(&listening, &stop, &io_event, None, |op, _| {
+                unsafe { ConnectNamedPipe(listening.0, op) }
+            });
+            let connected = result.is_ok()
+                || result.as_ref().err().and_then(io::Error::raw_os_error) == Some(ERROR_PIPE_CONNECTED as i32);
+            if stop.stopped.load(Ordering::Acquire) {
                 return;
             }
             let next = match create(&name, false, &security) {
                 Ok(p) => p,
                 Err(e) => {
                     (hooks.log)(format!("[app] Console control stopped: {e}"));
-                    LISTENING.lock().unwrap().take();
+                    let mut current = LISTENING.lock().unwrap();
+                    if current.as_ref().is_some_and(|listener| Arc::ptr_eq(&listener.stop, &stop)) {
+                        stop.cancel();
+                        current.take();
+                    }
                     return;
                 }
             };
@@ -651,84 +703,173 @@ mod pipe {
                 continue;
             }
             let hooks = hooks.clone();
-            thread::spawn(move || {
-                serve(&hooks, client);
-                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            let stop = stop.clone();
+            let worker = Worker;
+            let spawn = thread::Builder::new().spawn(move || {
+                let _worker = worker;
+                serve(&hooks, client, &stop);
             });
+            // If the thread could not start, its closure drops the client and worker slot.
+            drop(spawn);
         }
     }
 
-    fn into_file(pipe: Pipe) -> File {
-        let file = unsafe { File::from_raw_handle(pipe.0) };
-        std::mem::forget(pipe);
-        file
-    }
-
-    fn serve(hooks: &Hooks, pipe: Pipe) {
-        let mut file = into_file(pipe);
-        let Some(request) = read_request(&mut file) else { return };
+    fn serve(hooks: &Hooks, pipe: Pipe, stop: &Stop) {
+        let Ok(io_event) = event() else { return };
+        let Some(request) = read_request(&pipe, stop, &io_event) else { return };
+        if stop.stopped.load(Ordering::Acquire) { return; }
         let mut gone = false;
-        let quit = (hooks.handle)(&request, &mut |r| {
+        let quit = (hooks.handle)(&request, &stop.stopped, &mut |r| {
             // Once the tool is gone (Ctrl+C), the rest of the answer has nowhere to go.
-            if !gone && reply(&mut file, r).is_err() {
+            if !gone && reply(&pipe, stop, &io_event, r).is_err() {
                 gone = true;
             }
         });
-        finish(file);
+        if !gone {
+            // The CLI closes its handle after the final reply. Allow it to drain the pipe,
+            // with a deadline even if it never reads or closes.
+            let _ = read(&pipe, stop, &io_event, Instant::now() + RESPONSE_TIMEOUT, &mut [0]);
+        }
+        drop(pipe);
         if quit {
             (hooks.quit)();
         }
     }
 
-    /// One line, waiting without blocking so a client that never sends can't hold a thread.
-    fn read_request(file: &mut File) -> Option<Vec<u8>> {
+    /// One line, with a deadline across all reads.
+    fn read_request(pipe: &Pipe, stop: &Stop, io_event: &OwnedHandle) -> Option<Vec<u8>> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut data = Vec::new();
+        let mut buf = [0; 16 * 1024];
         loop {
-            if Instant::now() >= deadline { return None; }
-            let mut available = 0u32;
-            let ok = unsafe {
-                PeekNamedPipe(file.as_raw_handle() as HANDLE, null_mut(), 0, null_mut(), &mut available, null_mut())
-            };
-            if ok == 0 {
-                return None;
-            }
-            if available == 0 {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            let mut buf = vec![0u8; available.min(BUFFER) as usize];
-            let n = file.read(&mut buf).ok()?;
+            let n = read(pipe, stop, io_event, deadline, &mut buf).ok()?;
             if n == 0 { return None; }
-            data.extend_from_slice(&buf[..n]);
-            if let Some(end) = data.iter().position(|&b| b == b'\n') {
-                data.truncate(end);
+            if append_request(&mut data, &buf[..n])? {
                 return Some(data);
             }
-            if data.len() > MAX_REQUEST {
-                return None;
-            }
         }
     }
 
-    fn reply(file: &mut File, reply: &Reply) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(reply).unwrap_or_default();
+    fn read(pipe: &Pipe, stop: &Stop, io_event: &OwnedHandle, deadline: Instant, buf: &mut [u8]) -> io::Result<usize> {
+        transfer(pipe, stop, io_event, Some(deadline), |op, n| {
+            unsafe { ReadFile(pipe.0, buf.as_mut_ptr(), buf.len() as u32, n, op) }
+        })
+    }
+
+    fn reply(pipe: &Pipe, stop: &Stop, io_event: &OwnedHandle, reply: &Reply) -> io::Result<()> {
+        let mut line = serde_json::to_vec(reply)?;
         line.push(b'\n');
-        file.write_all(&line)
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        let mut remaining = line.as_slice();
+        while !remaining.is_empty() {
+            let chunk = &remaining[..remaining.len().min(BUFFER as usize)];
+            let n = transfer(pipe, stop, io_event, Some(deadline), |op, n| {
+                unsafe { WriteFile(pipe.0, chunk.as_ptr(), chunk.len() as u32, n, op) }
+            })?;
+            if n == 0 { return Err(ErrorKind::WriteZero.into()); }
+            remaining = &remaining[n..];
+        }
+        Ok(())
     }
 
-    /// Lets the tool read everything before the connection closes.
-    fn finish(file: File) {
-        let handle = file.as_raw_handle() as HANDLE;
-        unsafe {
-            FlushFileBuffers(handle);
-            DisconnectNamedPipe(handle);
+    /// Run one operation per pipe. On cancellation keep the OVERLAPPED and its buffer alive
+    /// until the kernel confirms completion, even if the operation just beat CancelIoEx.
+    fn transfer(
+        pipe: &Pipe, stop: &Stop, io_event: &OwnedHandle, deadline: Option<Instant>,
+        submit: impl FnOnce(*mut OVERLAPPED, *mut u32) -> i32,
+    ) -> io::Result<usize> {
+        if stop.stopped.load(Ordering::Acquire) { return Err(ErrorKind::Interrupted.into()); }
+        if deadline.is_some_and(|end| Instant::now() >= end) { return Err(ErrorKind::TimedOut.into()); }
+        let event_handle = io_event.as_raw_handle() as HANDLE;
+        if unsafe { ResetEvent(event_handle) } == 0 { return Err(io::Error::last_os_error()); }
+        let mut operation = OVERLAPPED { hEvent: event_handle, ..unsafe { std::mem::zeroed() } };
+        let mut bytes = 0;
+        if submit(&mut operation, &mut bytes) != 0 {
+            return Ok(bytes as usize);
         }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(error);
+        }
+        let timeout = deadline.map_or(INFINITE, |end| {
+            end.saturating_duration_since(Instant::now()).as_millis().min((INFINITE - 1) as u128) as u32
+        });
+        let handles = [stop.event.as_raw_handle() as HANDLE, event_handle];
+        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
+        if wait == WAIT_OBJECT_0 + 1 {
+            if unsafe { GetOverlappedResult(pipe.0, &operation, &mut bytes, 0) } != 0 {
+                return Ok(bytes as usize);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let error = match wait {
+            WAIT_OBJECT_0 => ErrorKind::Interrupted.into(),
+            WAIT_TIMEOUT => ErrorKind::TimedOut.into(),
+            _ => io::Error::last_os_error(),
+        };
+        unsafe {
+            CancelIoEx(pipe.0, &operation);
+            GetOverlappedResult(pipe.0, &operation, &mut bytes, 1);
+        }
+        Err(error)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::fs::File;
+        use std::io::{BufRead, BufReader, Write};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+
+        fn pipe_pair() -> (Pipe, File) {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let sid = crate::platform::current_user_sid().unwrap();
+            let acl = security(&sid, false).unwrap();
+            let name: Vec<u16> = format!(r"\\.\pipe\phi2ray-io-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+                .encode_utf16().chain(Some(0)).collect();
+            let server = create(&name, true, &acl).unwrap();
+            let handle = unsafe { CreateFileW(name.as_ptr(), CLIENT_ACCESS, 0, std::ptr::null(), OPEN_EXISTING, 0, null_mut()) };
+            assert_ne!(handle, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+            (server, unsafe { File::from_raw_handle(handle as _) })
+        }
+
+        #[test]
+        fn the_pipe_delivers_the_final_reply() {
+            let (server, mut client) = pipe_pair();
+            let worker = thread::spawn(move || {
+                let hooks = Hooks {
+                    handle: Box::new(|request, _, send| {
+                        assert_eq!(request, b"hello");
+                        send(&Reply::Done { data: serde_json::json!("hi") });
+                        false
+                    }),
+                    quit: Box::new(|| {}),
+                    log: Box::new(|_| {}),
+                };
+                serve(&hooks, server, &Stop::new().unwrap());
+            });
+            client.write_all(b"hello\n").unwrap();
+            let mut result = String::new();
+            BufReader::new(&client).read_line(&mut result).unwrap();
+            assert!(matches!(serde_json::from_str::<Reply>(&result), Ok(Reply::Done { data }) if data == "hi"));
+            drop(client);
+            worker.join().unwrap();
+        }
+
+        #[test]
+        fn pipe_read_has_a_deadline_and_can_be_cancelled() {
+            let (server, mut client) = pipe_pair();
+            let stop = Stop::new().unwrap();
+            let io_event = event().unwrap();
+            let read_byte = |deadline, byte: &mut [u8]| read(&server, &stop, &io_event, deadline, byte);
+            assert_eq!(read_byte(Instant::now() + Duration::from_millis(80), &mut [0]).unwrap_err().kind(), ErrorKind::TimedOut);
+            client.write_all(b"a").unwrap();
+            let mut byte = [0];
+            assert_eq!(read_byte(Instant::now() + Duration::from_secs(1), &mut byte).unwrap(), 1);
+            assert_eq!(byte, *b"a");
+            stop.cancel();
+            assert_eq!(read_byte(Instant::now() + Duration::from_secs(1), &mut [0]).unwrap_err().kind(), ErrorKind::Interrupted);
+        }
 
         /// The account may talk over the pipe but not open server ends of it (the release
         /// rules, minus the Administrators owner, which needs elevation).
@@ -761,7 +902,7 @@ mod pipe {
             use crate::ipc::{Command, Request};
             let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/cli/target/debug/phi2ray.exe");
             start(Hooks {
-                handle: Box::new(|request, send| {
+                handle: Box::new(|request, _, send| {
                     let request: Request = serde_json::from_slice(request).unwrap();
                     match request.command {
                         Command::Test { .. } => {

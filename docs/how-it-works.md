@@ -9,10 +9,14 @@ does under the hood and why.
                           └──── DNS over HTTPS ─────┘
 ```
 
-- **sing-box** only handles the virtual network adapter, routing and DNS. It hands every
-  connection to Xray, so any transport Xray supports also works in VPN mode.
+- **sing-box** runs the virtual network adapter, routing and DNS in VPN mode. The adapter hands
+  connections to Xray, so the same Xray transports work in VPN and proxy modes.
 - **Xray** talks to your server. Its own connection is routed around the tunnel by the system
   itself, so it can't loop back into it.
+- Supported sing-box outbounds and userspace endpoints use an additional sing-box process.
+  Xray reaches it over a private, authenticated loopback proxy. Phi2ray chooses its listeners
+  and routes and pins the outer server IP. The Linux helper runs the bridge as its core account
+  with no additional capabilities.
 - On Linux the cores use a dedicated route exemption by UID. On Windows the VPN server's IP
   needs a host route outside the TUN. Keep the kill switch on to block ordinary applications
   from using that route directly.
@@ -89,8 +93,16 @@ the host's nftables chain. VM, container and bridge coverage depends on the host
 - In System proxy mode, automatic proxy detection (WPAD) and setup scripts are off while you're
   connected, so a fake one on public Wi-Fi can't send your browser around the proxy.
 - Your server's name is looked up over encrypted DNS first. Ordinary mode may fall back to a
-  recent public DNS result or to system DNS. Absolute requires an encrypted lookup or an
-  explicit server IP. A cached DNS result does not authenticate a server.
+  recent public DNS result or to system DNS. Absolute uses encrypted DNS through the current
+  tunnel where available, or directly through fixed HTTPS resolvers under its firewall barrier.
+  A healthy connection to the same authenticated profile can supply its current address during
+  the switch. If encrypted DNS is unavailable, Absolute tries the same profile's verified address
+  from the past 24 hours, a recent public address learned in ordinary mode, or an unexpired public
+  address in the Windows DNS cache. The cache lookup sends no DNS traffic. Only transports that
+  authenticate the server qualify for these cached addresses. From the server menu,
+  **Absolute entry IP** accepts a provider-confirmed public IP without changing the hostname
+  or port in the profile. Absolute checks the new connection through the protected probe
+  before opening user routes.
 - Saved servers are encrypted for your account, which keeps them safe if the file is copied
   somewhere else. Programs running as you can still read them, as with any app. On Linux systems
   with no keyring the key sits in a file next to them, readable only by you, which protects less.

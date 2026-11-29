@@ -3,6 +3,22 @@
 
 use std::path::Path;
 
+fn read_marker<T: serde::de::DeserializeOwned>(
+    marker: &Path,
+    valid: impl FnOnce(&T) -> bool,
+) -> Result<Option<T>, String> {
+    let bytes = match std::fs::read(marker) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read the system proxy backup at {}: {error}", marker.display())),
+    };
+    serde_json::from_slice(&bytes).ok().filter(valid).map(Some).ok_or_else(|| format!(
+        "The system proxy backup at {} is damaged or incomplete. Proxy settings were left as they are. \
+         Check your system proxy settings, then move the backup file before reconnecting in System proxy mode.",
+        marker.display()
+    ))
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -29,8 +45,7 @@ mod imp {
     const PROXY_TYPE_DIRECT: u32 = 0x1;
     const PROXY_TYPE_PROXY: u32 = 0x2;
 
-    #[derive(Default, Serialize, Deserialize)]
-    #[serde(default)]
+    #[derive(Serialize, Deserialize)]
     struct Saved {
         enable: u32,
         server: String,
@@ -48,8 +63,12 @@ mod imp {
             .map_err(|e| format!("cannot open proxy settings: {e}"))
     }
 
-    fn read_marker(marker: &Path) -> Option<Saved> {
-        serde_json::from_slice(&fs::read(marker).ok()?).ok()
+    fn read_marker(marker: &Path) -> Result<Option<Saved>, String> {
+        super::read_marker(marker, |saved: &Saved| {
+            saved.ours.strip_prefix("127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port != 0)
+        })
     }
 
     fn write_marker(marker: &Path, saved: &Saved) -> Result<(), String> {
@@ -62,9 +81,10 @@ mod imp {
     }
 
     pub fn enable(port: u16, marker: &Path) -> Result<(), String> {
+        let saved = read_marker(marker)?;
         let key = open()?;
         // A backup left by a crash still holds the user's own settings: keep it.
-        let mut saved = read_marker(marker).unwrap_or_else(|| Saved {
+        let mut saved = saved.unwrap_or_else(|| Saved {
             enable: key.get_value("ProxyEnable").unwrap_or(0),
             server: key.get_value("ProxyServer").unwrap_or_default(),
             overrides: key.get_value("ProxyOverride").unwrap_or_default(),
@@ -79,24 +99,12 @@ mod imp {
     }
 
     pub fn restore(marker: &Path) -> Result<(), String> {
-        let Ok(bytes) = fs::read(marker) else { return Ok(()) };
+        let Some(saved) = read_marker(marker)? else { return Ok(()) };
         let key = open()?;
-        let current = query_text(INTERNET_PER_CONN_PROXY_SERVER).unwrap_or_else(|| key.get_value("ProxyServer").unwrap_or_default());
-        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
-            // The backup is unreadable, so the earlier settings are unknown. Undo only what is
-            // certainly ours (a proxy on this computer) and leave everything else alone.
-            if current.starts_with("127.0.0.1:") {
-                key.set_value("ProxyEnable", &0u32).map_err(|e| format!("cannot restore system proxy: {e}"))?;
-                notify();
-            }
-            let _ = fs::remove_file(marker);
-            return Err(
-                "The saved proxy settings were damaged, so only Phi2ray's own proxy was turned off. \
-                 Check the proxy settings in Windows."
-                    .into(),
-            );
-        };
-        if !saved.ours.is_empty() && query_text(INTERNET_PER_CONN_PROXY_SERVER).is_some_and(|s| s != saved.ours) {
+        let current = query_text(INTERNET_PER_CONN_PROXY_SERVER)
+            .or_else(|| key.get_value::<String, _>("ProxyServer").ok())
+            .ok_or("Cannot verify ownership of the current Windows proxy.")?;
+        if current != saved.ours {
             // Someone set another proxy since Phi2ray set its own: their choice stays.
             let _ = fs::remove_file(marker);
             return Err("The Windows proxy settings were changed by another program, so they were left as they are.".into());
@@ -214,4 +222,18 @@ pub fn enable(port: u16, marker: &Path) -> Result<(), String> {
 
 pub fn restore(marker: &Path) -> Result<(), String> {
     imp::restore(marker)
+}
+
+#[cfg(test)]
+#[test]
+fn damaged_backups_are_preserved_for_manual_recovery() {
+    let marker = std::env::temp_dir().join(format!("phi2ray-proxy-test-{}.json", rand::random::<u64>()));
+    for bytes in [b"{".as_slice(), b"{}".as_slice()] {
+        std::fs::write(&marker, bytes).unwrap();
+        // Both commands reject the backup before calling any operating-system proxy APIs.
+        assert!(restore(&marker).unwrap_err().contains("Proxy settings were left"));
+        assert!(enable(49152, &marker).unwrap_err().contains("Proxy settings were left"));
+        assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+    }
+    std::fs::remove_file(marker).unwrap();
 }

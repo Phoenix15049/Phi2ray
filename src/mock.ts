@@ -18,6 +18,7 @@ const make = (name: string, protocol: Profile["protocol"], network: string, secu
   port: 443,
   groupId,
   starred: false,
+  absoluteEntryIp: null,
   stream: { network, security },
   insecure: security === "none" && protocol !== "shadowsocks" ? "unencrypted" : null,
 });
@@ -108,8 +109,9 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
     profiles = [...profiles, ...links.map((_, i) => make(`Imported ${i + 1}`, "vless", "ws", "tls", groupId))];
     return { groupId, added: links.length, errors: [] };
   },
-  update_profile: ({ id, name, starred }) => {
-    profiles = profiles.map((p) => p.id === id ? { ...p, name: name ?? p.name, starred: starred ?? p.starred } : p);
+  update_profile: ({ id, name, starred, absoluteEntryIp }) => {
+    profiles = profiles.map((p) => p.id === id ? { ...p, name: name ?? p.name, starred: starred ?? p.starred,
+      absoluteEntryIp: absoluteEntryIp === undefined ? p.absoluteEntryIp : absoluteEntryIp || null } : p);
   },
   set_group_sort: ({ id, byDelay }) => {
     groups = groups.map((g) => g.id === id ? { ...g, sortByDelay: byDelay } : g);

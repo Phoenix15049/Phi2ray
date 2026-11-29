@@ -3,12 +3,12 @@ import { About, ADMIN_REQUIRED, api, DEFAULT_GROUP, DelayResult, Group, LibraryK
 import logo from "./assets/logo.svg";
 import { useDeck } from "./deck";
 import { DEFAULT_SETTINGS } from "./defaults";
-import { AddKind, AddSheet, GroupSheet, LibraryDialog, looksLikeSubscription } from "./GroupSheets";
+import { AddKind, AddSheet, GroupSheet, LibraryAction, LibraryDialog, looksLikeSubscription } from "./GroupSheets";
 import { I18n, makeT, StringKey } from "./i18n";
 import { InfoSheet } from "./InfoSheet";
 import { LibraryMenu, MenuAction } from "./LibraryMenu";
 import { useReorder } from "./reorder";
-import { canDropImport, importFileError, readDroppedImport } from "./dropImport";
+import { canDropImport, importFileError, looksLikeOpenNpv, looksLikeOpenvpn, readDroppedImport } from "./dropImport";
 import { Iris, Rays, RayState } from "./Rays";
 import { absoluteStatusLabel, modeOptions, SettingsSheet } from "./SettingsSheet";
 import { SplitSheet } from "./SplitSheet";
@@ -108,7 +108,7 @@ export default function App() {
   const [testing, setTesting] = useState(false);
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<(LibraryTarget & { x: number; y: number; opener: HTMLElement; closing?: boolean }) | null>(null);
-  const [libraryAction, setLibraryAction] = useState<(LibraryTarget & { action: "rename" | "delete" | "export"; opener: HTMLElement }) | null>(null);
+  const [libraryAction, setLibraryAction] = useState<(LibraryTarget & { action: LibraryAction; opener: HTMLElement }) | null>(null);
   const [dropOver, setDropOver] = useState(false);
   const [sheet, setSheet] = useState<SheetName>(null);
   const absoluteOpener = useRef<HTMLElement | null>(null);
@@ -305,9 +305,13 @@ export default function App() {
       if (sheet) return;
       const current = ++drop;
       try {
-        const text = await readDroppedImport(data);
+        const { text, warnings } = await readDroppedImport(data, tRef.current);
         if (!active || current !== drop) return;
-        if (!text) { toast("error", tRef.current("dropEmpty")); return; }
+        if (warnings.length) toast("error", warnings.join("\n"));
+        if (!text) {
+          if (!warnings.length) toast("error", tRef.current("dropEmpty"));
+          return;
+        }
         setMenu((current) => current ? { ...current, closing: true } : null);
         setAddPreset({ kind: looksLikeSubscription(text) ? "subscription" : "links", text, dropped: true });
         setSheet("add");
@@ -408,7 +412,9 @@ export default function App() {
     try {
       const clip = (await navigator.clipboard.readText()).trim();
       if (looksLikeSubscription(clip)) preset = { kind: "subscription", text: clip };
-      else if (clip.startsWith("{") || clip.startsWith("[") || clip.includes("://") || /^\s*\[Interface\]/im.test(clip) || /^[A-Za-z0-9+/=_-]{40,}$/.test(clip)) preset = { kind: "links", text: clip };
+      else if (clip.startsWith("{") || clip.startsWith("[") || clip.includes("://") ||
+        /^\s*\[Interface\]/im.test(clip) || looksLikeOpenvpn(clip) || looksLikeOpenNpv(clip) ||
+        /^[A-Za-z0-9+/=_-]{40,}$/.test(clip)) preset = { kind: "links", text: clip };
     } catch {
       // Clipboard access can be denied; the user can paste manually.
     }
@@ -639,7 +645,7 @@ export default function App() {
   const groupName = (g: Group) => (g.id === DEFAULT_GROUP && g.name === "My servers" ? t("myServers") : g.name);
   const menuActions = (): MenuAction[] => {
     if (!menu) return [];
-    const confirm = (action: "rename" | "delete" | "export") => () => {
+    const confirm = (action: LibraryAction) => () => {
       setLibraryAction({ ...menu, action });
       setSheet("library");
     };
@@ -663,6 +669,10 @@ export default function App() {
         { label: t("testOne"), icon: Icon.bolt(), run: () => void testProfiles([profile.id]), disabled: testing },
         { label: t(profile.starred ? "unstarItem" : "starItem"), icon: Icon.star(profile.starred), run: () => void changeLibrary(() => api.updateProfile(profile.id, { starred: !profile.starred })) },
       );
+      if (status.absoluteSupported && !profile.insecure && !["openvpn", "singbox"].includes(profile.protocol)
+          && !profile.address.includes(":") && !/^\d+(?:\.\d+){3}$/.test(profile.address)) {
+        actions.push({ label: t("absoluteEntryIp"), icon: Icon.globe(), run: confirm("absoluteIp"), disabled: busy });
+      }
     }
     actions.push(
       { label: t("exportConfigs"), icon: Icon.copy(), run: confirm("export"), disabled: menu.kind === "group" && !counts[menu.id] },
@@ -916,7 +926,7 @@ export default function App() {
                 </>
               ) : (
                 <button className="peek-open" onClick={() => deckGo(1)}>
-                  {selected && <ProtocolBadge protocol={selected.protocol} />}
+                  {selected && <ProtocolBadge protocol={selected.protocol} network={selected.stream.network} />}
                   <span className="peek-text">
                     <strong>{serverName}</strong>
                     <span>
@@ -1074,7 +1084,7 @@ export default function App() {
                           {...rowOrder.handle(p.id)}>{Icon.grip()}</button>
                         <button className={`server ${isSelected ? "selected" : ""} ${isLive ? "live" : ""}`} onClick={() => select(p.id)}
                           aria-haspopup="menu" onKeyDown={contextProps(target).onKeyDown}>
-                          <ProtocolBadge protocol={p.protocol} />
+                          <ProtocolBadge protocol={p.protocol} network={p.stream.network} />
                           <span className="server-info">
                             <span className="server-name-line">
                               {p.starred && <span className="server-star" title={t("starredItem")} aria-label={t("starredItem")}>{Icon.star(true)}</span>}
@@ -1205,10 +1215,12 @@ export default function App() {
         <Presence show={sheet === "library"}>
           {libraryAction && <LibraryDialog key={`${libraryAction.id}-${libraryAction.action}`}
             {...libraryAction} count={libraryAction.kind === "group" ? counts[libraryAction.id] ?? 0 : undefined}
+            absoluteEntryIp={profiles.find((profile) => profile.id === libraryAction.id)?.absoluteEntryIp}
             onClose={() => setSheet(null)} onConfirm={async (name) => {
               const { kind, id, action } = libraryAction;
               if (action === "delete") return kind === "group" ? deleteGroup(id) : remove(id);
               if (action === "rename") return changeLibrary(() => kind === "group" ? api.updateGroup(id, name) : api.updateProfile(id, { name }));
+              if (action === "absoluteIp") return changeLibrary(() => api.updateProfile(id, { absoluteEntryIp: name }));
               try {
                 const clipboard = navigator.clipboard;
                 if (typeof ClipboardItem === "function" && typeof clipboard.write === "function") {

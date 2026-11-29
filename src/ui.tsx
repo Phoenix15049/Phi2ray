@@ -397,10 +397,34 @@ const PROTOCOL_LABEL: Record<Profile["protocol"], string> = {
   http: "HTTP",
   socks: "SOCKS",
   wireguard: "WG",
+  openvpn: "OVPN",
+  hysteria: "HY2",
+  singbox: "SB",
+  masque: "MQ",
 };
 
-export function ProtocolBadge({ protocol }: { protocol: Profile["protocol"] }) {
-  return <span className={`proto proto-${protocol}`} title={protocol === "wireguard" ? "WireGuard" : undefined}>{PROTOCOL_LABEL[protocol]}</span>;
+const SINGBOX_BADGE: Record<string, [string, string]> = {
+  tuic: ["TUIC", "TUIC v5"],
+  anytls: ["ATLS", "AnyTLS"],
+  hysteria: ["HY1", "Hysteria"],
+  hysteria2: ["HY2", "Hysteria 2"],
+  naive: ["NP", "NaïveProxy"],
+  ssh: ["SSH", "SSH"],
+  snell: ["SN", "Snell"],
+  shadowsocks: ["SS", "Shadowsocks"],
+  socks: ["SOCKS", "SOCKS5"],
+  http: ["HTTP", "HTTP proxy"],
+  trojan: ["TR", "Trojan"],
+  vmess: ["VM", "VMess"],
+  vless: ["VL", "VLESS"],
+  openconnect: ["OC", "OpenConnect"],
+  chain: ["CHAIN", "sing-box proxy chain"],
+};
+
+export function ProtocolBadge({ protocol, network }: { protocol: Profile["protocol"]; network: string }) {
+  const titles: Partial<Record<Profile["protocol"], string>> = { wireguard: "WireGuard", openvpn: "OpenVPN", hysteria: "Hysteria 2", masque: "MASQUE" };
+  const [label, title] = (protocol === "singbox" && SINGBOX_BADGE[network]) || [PROTOCOL_LABEL[protocol], titles[protocol]];
+  return <span className={`proto proto-${protocol}`} title={title}>{label}</span>;
 }
 
 export function formatBytes(bytes: number) {

@@ -1,7 +1,8 @@
-import { ReactNode, useEffect, useRef, useState } from "react";
+import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { About, api, Mode, Settings, Status } from "./api";
 import { StringKey, T, useT } from "./i18n";
 import { Icon, revealInStrip, Segmented, Sheet, Switch } from "./ui";
+import windowsTimeZones from "../src-tauri/src/windows-time-zones.json";
 
 export const modeOptions = (t: T): { id: Mode; label: string; hint: string }[] => [
   { id: "tun", label: t("modeVpn"), hint: t("modeVpnHint") },
@@ -111,11 +112,63 @@ export function absoluteStatusLabel(phase: string): StringKey {
   return phase === "off" ? "absoluteOff" : phase === "active" ? "absoluteActive" : phase === "error" ? "absoluteError" : "absolutePreparing";
 }
 
+function normalizeZoneSearch(text: string) {
+  return text.toLowerCase().trim()
+    .replace(/[٠-٩۰-۹]/g, (digit) => String(digit.charCodeAt(0) & 15))
+    .replaceAll("_", " ")
+    .replaceAll("−", "-")
+    .replace(/\b(?:utc|gmt)\s*(?=[+-])/g, "gmt")
+    .replace(/([+-])(\d)(?=:|\b)/g, (_, sign, hour) => `${sign}0${hour}`);
+}
+
+function AbsoluteZonePicker({ value, disabled, onChange }: {
+  value: string;
+  disabled: boolean;
+  onChange: (zone: string) => void;
+}) {
+  const t = useT();
+  const [search, setSearch] = useState("");
+  const zones = useMemo(() => {
+    const now = new Date();
+    return Object.keys(windowsTimeZones).map((id) => {
+      const name = id.replaceAll("_", " ");
+      try {
+        const offset = new Intl.DateTimeFormat("en-US", {
+          timeZone: id, hour: "numeric", timeZoneName: "longOffset",
+        }).formatToParts(now).find((part) => part.type === "timeZoneName")?.value;
+        return { id, label: offset ? `${name} · ${offset === "GMT" ? "GMT+00:00" : offset}` : name };
+      } catch {
+        return { id, label: name };
+      }
+    });
+  }, []);
+  const query = normalizeZoneSearch(search);
+  const matches = zones.filter((zone) => normalizeZoneSearch(zone.label).includes(query));
+  const current = zones.find((zone) => zone.id === value);
+
+  return (
+    <div className="absolute-zone">
+      <label htmlFor="absolute-timezone">{t("absoluteZone")}</label>
+      <input type="search" className="input ltr-input" autoComplete="off" spellCheck={false}
+        aria-label={t("absoluteZoneSearch")} placeholder={t("absoluteZoneSearch")} value={search}
+        disabled={disabled} onChange={(e) => setSearch(e.target.value)} />
+      <select id="absolute-timezone" className="select ltr-input" dir="ltr" value={value}
+        disabled={disabled} onChange={(e) => {
+          setSearch("");
+          onChange(e.target.value);
+        }}>
+        <option value="">{t("absoluteZoneAuto")}</option>
+        {value && !matches.some((zone) => zone.id === value) && <option value={value}>{current?.label ?? value}</option>}
+        {matches.map((zone) => <option key={zone.id} value={zone.id}>{zone.label}</option>)}
+      </select>
+      {matches.length === 0 && <span role="status">{t("absoluteZoneNoResults")}</span>}
+    </div>
+  );
+}
+
 export function SettingsSheet(p: Props) {
   const t = useT();
   const s = p.settings;
-  const [absoluteZone, setAbsoluteZone] = useState(s.absoluteTimezone);
-  useEffect(() => setAbsoluteZone(s.absoluteTimezone), [s.absoluteTimezone]);
   return (
     <Sheet title={t("settings")} onClose={p.onClose} covered={p.covered} subhead={<SectionNav />}>
       {p.needsReconnect && (
@@ -226,14 +279,8 @@ export function SettingsSheet(p: Props) {
               <Switch checked={s.absoluteBrowserLocation} label={t("absoluteBrowserLocation")}
                 onChange={(v) => p.onChange({ absoluteBrowserLocation: v })} disabled={p.busy || s.absoluteMode || !!p.status.absolute.error} />
             </Row>
-            <label className="absolute-zone">
-              <span>{t("absoluteZone")}</span>
-              <input className="input ltr-input" value={absoluteZone} placeholder="Auto / America/Toronto" disabled={p.busy}
-                onChange={(e) => setAbsoluteZone(e.target.value)} onBlur={() => {
-                  const value = absoluteZone.trim();
-                  if (value !== s.absoluteTimezone) p.onChange({ absoluteTimezone: value });
-                }} />
-            </label>
+            <AbsoluteZonePicker value={s.absoluteTimezone} disabled={p.busy}
+              onChange={(zone) => p.onChange({ absoluteTimezone: zone })} />
             {p.status.absolute.error && <div className="alert danger absolute-error" role="alert">
               <span dir="auto">{p.status.absolute.error}</span>
               {!s.absoluteMode && <button className="btn small" disabled={p.busy} onClick={p.onAbsoluteToggle}>{t("absoluteRestore")}</button>}

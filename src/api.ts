@@ -7,11 +7,12 @@ export type Mode = "tun" | "system" | "manual";
 export type Profile = {
   id: string;
   name: string;
-  protocol: "vless" | "vmess" | "trojan" | "shadowsocks" | "http" | "socks" | "wireguard";
+  protocol: "vless" | "vmess" | "trojan" | "shadowsocks" | "http" | "socks" | "wireguard" | "openvpn" | "hysteria" | "singbox" | "masque";
   address: string;
   port: number;
   groupId: string;
   starred: boolean;
+  absoluteEntryIp: string | null;
   stream: { network: string; security: string };
   /** Not encrypted to the server, or its TLS certificate isn't checked. */
   insecure: "unencrypted" | "unverified" | null;
@@ -208,7 +209,9 @@ export const api = {
   getState: () => backend.call<{ groups: Group[]; profiles: Profile[]; settings: Settings }>("get_state"),
   importLinks: (text: string, groupId: string, newGroupName?: string) =>
     backend.call<{ groupId: string; added: number; errors: string[] }>("import_links", { text, groupId, newGroupName }),
-  updateProfile: (id: string, patch: { name?: string; starred?: boolean }) =>
+  readConfigArchive: (base64: string) =>
+    backend.call<{ text: string; errors: string[] }>("read_config_archive", { base64 }),
+  updateProfile: (id: string, patch: { name?: string; starred?: boolean; absoluteEntryIp?: string }) =>
     backend.call<void>("update_profile", { id, ...patch }),
   moveLibraryItem: (kind: LibraryKind, id: string, earlier: boolean, targetId?: string) =>
     backend.call<void>("move_library_item", { kind, id, earlier, targetId }),

@@ -11,8 +11,16 @@ use url::Url;
 
 #[path = "custom.rs"]
 pub(crate) mod custom;
+#[path = "hysteria.rs"]
+mod hysteria;
 #[path = "wireguard.rs"]
 pub(crate) mod wireguard;
+#[path = "openvpn.rs"]
+pub(crate) mod openvpn;
+#[path = "singbox.rs"]
+pub(crate) mod singbox;
+#[path = "npvo.rs"]
+pub(crate) mod npvo;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,7 +31,11 @@ pub enum Protocol {
     Shadowsocks,
     Http,
     Socks,
+    Hysteria,
+    Masque,
     Wireguard,
+    Openvpn,
+    Singbox,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -83,6 +95,17 @@ pub struct LibraryPreferences {
     pub custom_name: bool,
     /// This profile was added by the user, even if it lives in a subscription group.
     pub local: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absolute_entry_ip: Option<std::net::IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_absolute_entry: Option<VerifiedEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifiedEntry {
+    pub profile_key: String,
+    pub ip: std::net::IpAddr,
+    pub checked_at: u64,
 }
 
 /// Most servers taken from one paste or subscription; real lists have tens to hundreds.
@@ -116,6 +139,7 @@ pub struct ProfileView {
     pub port: u16,
     pub group_id: String,
     pub starred: bool,
+    pub absolute_entry_ip: Option<std::net::IpAddr>,
     pub stream: StreamView,
     /// "unencrypted" or "unverified" (TLS that accepts any certificate); None when fine.
     pub insecure: Option<&'static str>,
@@ -128,6 +152,10 @@ pub struct StreamView {
 }
 
 impl Profile {
+    pub fn uses_bridge(&self) -> bool {
+        matches!(self.protocol, Protocol::Openvpn | Protocol::Singbox)
+    }
+
     pub fn validated(&self) -> Result<Self, String> {
         custom::validate_saved(self).map_err(|error| format!("This saved profile cannot be used: {error}."))
     }
@@ -145,6 +173,7 @@ impl Profile {
             port: self.port,
             group_id: self.group_id.clone(),
             starred: self.library.starred,
+            absolute_entry_ip: self.library.absolute_entry_ip,
             stream: StreamView { network: self.stream.network.clone(), security: self.stream.security.clone() },
             insecure: self.insecure(),
         }
@@ -154,6 +183,13 @@ impl Profile {
     /// "unverified": TLS that accepts any certificate (`allowInsecure`), so anyone on the path
     /// could pose as the server.
     pub fn insecure(&self) -> Option<&'static str> {
+        if self.protocol == Protocol::Singbox && self.outbound_settings.as_ref()
+            .and_then(|v| v["outbounds"].as_array()).is_some_and(|path| path.iter().any(|out| {
+                matches!(out["type"].as_str(), Some("http" | "socks")) && out.get("tls").is_none()
+            }))
+        {
+            return Some("unencrypted");
+        }
         let s = &self.stream;
         let plain = matches!(s.security.as_str(), "" | "none")
             && match self.protocol {
@@ -161,7 +197,8 @@ impl Profile {
                 Protocol::Trojan | Protocol::Http | Protocol::Socks => true,
                 Protocol::Vmess => matches!(self.method.as_str(), "none" | "zero"),
                 Protocol::Shadowsocks => matches!(self.method.as_str(), "none" | "plain"),
-                Protocol::Wireguard => false,
+                Protocol::Hysteria => false,
+                Protocol::Wireguard | Protocol::Openvpn | Protocol::Singbox | Protocol::Masque => false,
             };
         let download_unencrypted = matches!(self.protocol, Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks | Protocol::Http | Protocol::Socks)
             && self.stream.options.as_ref().is_some_and(custom::unencrypted_download);
@@ -198,8 +235,11 @@ pub fn parse_many(text: &str) -> Parsed {
 
     let mut out = Parsed { profiles: Vec::new(), errors: Vec::new(), skipped: 0 };
     let mut remaining = body.trim_start_matches('\u{feff}');
-    if is_openvpn(remaining) {
-        fail(&mut out, "OpenVPN profiles (.ovpn) need an OpenVPN client.".into());
+    if openvpn::looks_like_config(remaining) {
+        match openvpn::parse_config(remaining, "") {
+            Ok(profile) => push(&mut out, profile),
+            Err(error) => fail(&mut out, error),
+        }
         return out;
     }
     let mut index = 0;
@@ -228,6 +268,20 @@ pub fn parse_many(text: &str) -> Parsed {
             index += lines;
             remaining = rest;
             continue;
+        }
+        if let Some(payload) = npvo::payload(remaining) {
+            let mut values = serde_json::Deserializer::from_str(payload).into_iter::<Value>();
+            match values.next() {
+                Some(Ok(value)) => {
+                    let used = remaining.len() - payload.len() + values.byte_offset();
+                    npvo::collect(value, &mut out);
+                    index += remaining[..used].bytes().filter(|&b| b == b'\n').count();
+                    remaining = &remaining[used..];
+                    entries += 1;
+                    continue;
+                }
+                _ => { fail(&mut out, format!("Line {} (NPVO1): invalid JSON", index + 1)); break; }
+            }
         }
         if remaining.starts_with(['{', '[']) {
             let mut values = serde_json::Deserializer::from_str(remaining).into_iter::<Value>();
@@ -262,22 +316,6 @@ pub fn parse_many(text: &str) -> Parsed {
     out
 }
 
-fn is_openvpn(text: &str) -> bool {
-    let mut mode = false;
-    let mut endpoint = false;
-    for line in text.lines().take(MAX_LINES) {
-        let mut words = line.split_ascii_whitespace();
-        match words.next() {
-            Some("client") => mode = true,
-            Some("dev") if words.next().is_some_and(|dev| matches!(dev, "tun" | "tap")) => mode = true,
-            Some("remote") if words.next().is_some() => endpoint = true,
-            _ => {}
-        }
-        if mode && endpoint { return true; }
-    }
-    false
-}
-
 pub(crate) fn protected_npvs_error(bytes: &[u8]) -> Option<String> {
     let version = *bytes.strip_prefix(b"NPVS")?.first()?;
     if version >= 32 { return None; }
@@ -298,7 +336,7 @@ pub(crate) fn protected_npvs_error(bytes: &[u8]) -> Option<String> {
     } else {
         "This is a protected Npv Tunnel file."
     };
-    Some(format!("{reason} Ask the provider for a standard subscription link or Xray JSON."))
+    Some(format!("{reason} Ask the provider for an open NPV export, subscription link or Xray JSON."))
 }
 
 fn fail(out: &mut Parsed, message: String) {
@@ -314,7 +352,7 @@ fn push(out: &mut Parsed, mut p: Profile) {
 /// The link's protocol for error messages, or "?" when it doesn't look like one.
 fn scheme_of(line: &str) -> String {
     match line.split_once("://") {
-        Some((scheme, _)) if !scheme.is_empty() && scheme.len() <= 12 && scheme.chars().all(|c| c.is_ascii_alphanumeric()) => {
+        Some((scheme, _)) if !scheme.is_empty() && scheme.len() <= 16 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+')) => {
             scheme.to_ascii_lowercase()
         }
         _ => "?".into(),
@@ -328,31 +366,49 @@ pub fn parse_link(link: &str) -> Result<Profile, String> {
         "trojan" => parse_url_style(link, Protocol::Trojan),
         "vmess" => parse_vmess(link),
         "ss" => parse_ss(link),
-        "socks" | "socks5" => parse_socks5(link),
+        "socks" | "socks5" | "http-proxy" | "https-proxy" => parse_proxy_link(link),
+        "hysteria2" | "hy2" => hysteria::parse_link(link)
+            .or_else(|error| singbox::parse_link(link, "hysteria2").map_err(|_| error)),
+        "tuic" | "tuic5" => singbox::parse_link(link, "tuic"),
+        "anytls" => singbox::parse_link(link, "anytls"),
+        "hysteria" => singbox::parse_link(link, "hysteria"),
+        "naive+https" | "naive+quic" => singbox::parse_link(link, "naive"),
+        "ssh" => singbox::parse_link(link, "ssh"),
         "npv" | "npvs" | "napsternetv" => Err("Use the provider's standard share link, Xray JSON or WireGuard file".into()),
         "darktunnel" => Err("DarkTunnel exports need a standard share link or Xray JSON.".into()),
+        "httpcustom" => Err("HTTP Custom needs a standard export from the provider.".into()),
+        "httpinjector" => Err("HTTP Injector needs a standard export from the provider.".into()),
+        "sockshttp" => Err("SocksHTTP needs a SOCKS5 link or standard Xray JSON.".into()),
+        "netmod" => Err("NetMod needs a standard export from the provider.".into()),
         other => Err(format!("unsupported protocol: {}", other.chars().take(12).collect::<String>())),
     }
 }
 
-fn parse_socks5(link: &str) -> Result<Profile, String> {
-    let url = Url::parse(link).map_err(|_| "invalid SOCKS5 link")?;
+fn parse_proxy_link(link: &str) -> Result<Profile, String> {
+    let url = Url::parse(link).map_err(|_| "invalid proxy link")?;
+    let (protocol, security, default_port) = match url.scheme() {
+        "http-proxy" => ("http", "none", 80),
+        "https-proxy" => ("http", "tls", 443),
+        _ => ("socks", "none", 1080),
+    };
     if !matches!(url.path(), "" | "/") || url.query().is_some() {
-        return Err("SOCKS5 links take only a host, port, optional credentials and name".into());
+        return Err("Proxy links take only a host, port, optional credentials and name".into());
     }
-    let host = url.host_str().ok_or("missing SOCKS5 host")?;
-    let address = url::Host::parse(host).map_err(|_| "invalid SOCKS5 host")?.to_string();
+    let host = url.host_str().ok_or("missing proxy host")?;
+    let address = url::Host::parse(host).map_err(|_| "invalid proxy host")?.to_string();
     let (user, pass) = (url.username(), url.password().unwrap_or_default());
     let credential = |value: &str| percent_decode_str(value).decode_utf8().map(|s| s.into_owned())
-        .map_err(|_| "invalid SOCKS5 credentials");
+        .map_err(|_| "invalid proxy credentials");
     let (user, pass) = (credential(user)?, credential(pass)?);
     if user.is_empty() != pass.is_empty() || user.len() > 255 || pass.len() > 255 {
-        return Err("SOCKS5 requires both username and password (up to 255 bytes each)".into());
+        return Err("Proxy credentials require both username and password (up to 255 bytes each)".into());
     }
+    if protocol == "http" && user.contains(':') { return Err("HTTP proxy usernames cannot contain colons".into()); }
     custom::profile(&serde_json::json!({
         "remarks": url.fragment().map(decode),
-        "protocol": "socks",
-        "settings": {"address": address, "port": url.port().unwrap_or(1080), "user": user, "pass": pass}
+        "protocol": protocol,
+        "settings": {"address": address, "port": url.port().unwrap_or(default_port), "user": user, "pass": pass},
+        "streamSettings": {"network": "tcp", "security": security}
     }))
 }
 
@@ -613,6 +669,12 @@ mod tests {
         assert!(!parsed.errors[0].contains("secret"));
         assert!(parse_many(r#"{"v":5,"d":"opaque"}"#).errors[0].contains("SocksHTTP"));
         assert!(parse_many("darktunnel://opaque").errors[0].contains("DarkTunnel"));
+        for (scheme, app) in [("httpcustom", "HTTP Custom"), ("httpinjector", "HTTP Injector"),
+            ("sockshttp", "SocksHTTP"), ("netmod", "NetMod")] {
+            let parsed = parse_many(&format!("{scheme}://private-config"));
+            assert!(parsed.errors[0].contains(app));
+            assert!(!parsed.errors[0].contains("private-config"));
+        }
 
         let profile = parse_link("socks5://alice:p%40ss@[2001:db8::2]:8080#Example").unwrap();
         assert_eq!((profile.name.as_str(), profile.address.as_str(), profile.port), ("Example", "2001:db8::2", 8080));
@@ -624,6 +686,22 @@ mod tests {
         assert_eq!(parse_link("socks5://example.test").unwrap().port, 1080);
         assert!(parse_link("socks5://alice@example.test").is_err());
         assert!(parse_link("socks5://example.test?transport=unsupported").is_err());
+    }
+
+    #[test]
+    fn imports_http_proxy_aliases_without_treating_web_urls_as_proxies() {
+        let plain = parse_link("http-proxy://alice:pw@example.invalid").unwrap();
+        assert_eq!(plain.protocol, Protocol::Http);
+        assert_eq!(plain.port, 80);
+        assert_eq!(plain.insecure(), Some("unencrypted"));
+        let tls = parse_link("https-proxy://alice:p%40ss@example.invalid#TLS").unwrap();
+        assert_eq!(tls.port, 443);
+        assert_eq!(tls.insecure(), None);
+        let outbound = &crate::config::for_export(&tls)["outbounds"][0];
+        assert_eq!(outbound["settings"]["pass"], "p@ss");
+        assert_eq!(outbound["streamSettings"]["security"], "tls");
+        assert!(parse_link("https://example.invalid").is_err());
+        assert!(parse_link("http-proxy://alice%3Abob:pw@example.invalid").is_err());
     }
 
     #[test]

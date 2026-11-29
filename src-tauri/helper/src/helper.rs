@@ -41,6 +41,7 @@ struct Account {
 struct Running {
     xray: Option<Child>,
     tun: Option<Child>,
+    bridge: Option<Child>,
     tests: HashMap<u64, Child>,
 }
 
@@ -80,7 +81,7 @@ fn start() -> Result<(), String> {
     let helper = Arc::new(Helper {
         cores,
         account,
-        running: Mutex::new(Running { xray: None, tun: None, tests: HashMap::new() }),
+        running: Mutex::new(Running { xray: None, tun: None, bridge: None, tests: HashMap::new() }),
         out: Mutex::new(std::io::stdout()),
         next_test: AtomicU64::new(1),
     });
@@ -211,11 +212,30 @@ impl Helper {
                     Err(error) => self.reply(id, Outcome::Failed { error }),
                 }
             }
+            Command::StartBridge { config, port, test } => {
+                if !test { stop(self.running.lock().unwrap().bridge.take()); }
+                match self.bridge(&config, port, test) {
+                    Ok(child) => {
+                        let pid = child.id();
+                        let helper = self.clone();
+                        if test {
+                            let test = self.next_test.fetch_add(1, Ordering::SeqCst);
+                            self.running.lock().unwrap().tests.insert(test, child);
+                            thread::spawn(move || helper.wait_for_test(id, test, pid, port));
+                        } else {
+                            self.running.lock().unwrap().bridge = Some(child);
+                            thread::spawn(move || helper.wait_for_bridge(id, pid, port));
+                        }
+                    }
+                    Err(error) => self.reply(id, Outcome::Failed { error }),
+                }
+            }
             Command::Stop { core } => {
                 let mut running = self.running.lock().unwrap();
                 let child = match core {
                     Core::Xray => running.xray.take(),
                     Core::Tun => running.tun.take(),
+                    Core::Bridge => running.bridge.take(),
                 };
                 drop(running);
                 stop(child);
@@ -253,15 +273,12 @@ impl Helper {
                 self.reply(id, outcome);
             }
             Command::VerifyXrayListeners { ports } => {
-                let running = self.running.lock().unwrap();
-                let owned = !ports.is_empty() && ports.len() <= 8 && running.xray.as_ref().is_some_and(|child| {
-                    listener_pids(&ports).is_some_and(|owners| matches!(ports_state(child.id(), &ports, &owners), Ports::Ready))
-                });
-                drop(running);
-                let outcome = if owned { Outcome::Done } else {
-                    Outcome::Failed { error: "Could not verify Xray's local listeners.".into() }
-                };
-                self.reply(id, outcome);
+                let pid = self.running.lock().unwrap().xray.as_ref().map(Child::id);
+                self.verify_listeners(id, pid, &ports);
+            }
+            Command::VerifyBridgeListener { port } => {
+                let pid = self.running.lock().unwrap().bridge.as_ref().map(Child::id);
+                self.verify_listeners(id, pid, &[port]);
             }
         }
     }
@@ -278,6 +295,21 @@ impl Helper {
         let mut process = Process::new(self.cores.join("sing-box"));
         process.env_clear().args(["run", "-c", "stdin", "--disable-color", "-D", WORK_DIR]);
         self.launch(process, config, "tun", &TUN_CAPS)
+    }
+
+    fn bridge(self: &Arc<Self>, config: &str, port: u16, test: bool) -> Result<Child, String> {
+        let parsed = serde_json::from_str(config).map_err(|_| "Unreadable sing-box bridge config.")?;
+        crate::protocol::check_bridge(&parsed, port)?;
+        let mut process = Process::new(self.cores.join("sing-box"));
+        process.env_clear().args(["run", "-c", "stdin", "--disable-color", "-D", WORK_DIR]);
+        self.launch(process, config, if test { "" } else { "sing-box bridge" }, &[])
+    }
+
+    fn verify_listeners(&self, id: u64, pid: Option<u32>, ports: &[u16]) {
+        let owned = !ports.is_empty() && ports.len() <= 8 && pid.is_some_and(|pid| crate::protocol::owns_listeners(pid, ports));
+        self.reply(id, if owned { Outcome::Done } else {
+            Outcome::Failed { error: "Could not verify the core's local listeners.".into() }
+        });
     }
 
     /// Starts a core as the cores' account. Its config goes in through stdin, so no secret touches
@@ -349,6 +381,22 @@ impl Helper {
         self.reply(id, outcome);
     }
 
+    fn wait_for_bridge(&self, id: u64, pid: u32, port: u16) {
+        let outcome = match self.wait_ports(pid, &[port], |r| r.bridge.as_mut()) {
+            Ok(()) => Outcome::Done,
+            Err(outcome) => {
+                let mut running = self.running.lock().unwrap();
+                if running.bridge.as_ref().is_some_and(|c| c.id() == pid) {
+                    let child = running.bridge.take();
+                    drop(running);
+                    stop(child);
+                }
+                outcome
+            }
+        };
+        self.reply(id, outcome);
+    }
+
     fn wait_ports(&self, pid: u32, ports: &[u16], child: impl Fn(&mut Running) -> Option<&mut Child>) -> Result<(), Outcome> {
         let failed = |error: &str| Outcome::Failed { error: error.to_string() };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -357,8 +405,8 @@ impl Helper {
                 let mut running = self.running.lock().unwrap();
                 match child(&mut running).filter(|c| c.id() == pid).map(Child::try_wait) {
                     Some(Ok(None)) => {}
-                    Some(Ok(Some(status))) => return Err(failed(&format!("Xray exited ({status}). See logs for details."))),
-                    _ => return Err(failed("Xray was stopped.")),
+                    Some(Ok(Some(status))) => return Err(failed(&format!("The core exited ({status}). See logs for details."))),
+                    _ => return Err(failed("The core was stopped.")),
                 }
             }
             let owners = listener_pids(ports).ok_or_else(|| failed("Cannot read the list of open ports."))?;
@@ -368,7 +416,7 @@ impl Helper {
                 Ports::Waiting => {}
             }
             if Instant::now() > deadline {
-                return Err(failed("Xray did not start in time. See logs for details."));
+                return Err(failed("The core did not start in time. See logs for details."));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -470,8 +518,8 @@ impl Helper {
             let mut exited = Vec::new();
             {
                 let mut running = self.running.lock().unwrap();
-                let Running { xray, tun, .. } = &mut *running;
-                for (core, slot) in [(Core::Xray, xray), (Core::Tun, tun)] {
+                let Running { xray, tun, bridge, .. } = &mut *running;
+                for (core, slot) in [(Core::Xray, xray), (Core::Tun, tun), (Core::Bridge, bridge)] {
                     if let Some(Ok(Some(status))) = slot.as_mut().map(Child::try_wait) {
                         *slot = None;
                         exited.push((core, status.to_string()));
@@ -489,6 +537,7 @@ impl Helper {
         let mut running = self.running.lock().unwrap();
         stop(running.tun.take());
         stop(running.xray.take());
+        stop(running.bridge.take());
         for (_, child) in running.tests.drain() {
             stop(Some(child));
         }

@@ -33,22 +33,32 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
     let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
     let credential = || rand::thread_rng().sample_iter(Alphanumeric).take(24).map(char::from).collect::<String>();
     let proxy = crate::probe::LocalProxy { port, user: credential(), pass: credential() };
-    let mut cfg = config::build_test(profile, port);
-    cfg["inbounds"][0]["settings"]["accounts"] = serde_json::json!([{ "user": proxy.user, "pass": proxy.pass }]);
-    let cfg = cfg.to_string();
+    let bridge = profile.uses_bridge();
+    let cfg = if bridge {
+        crate::bridge::config(profile, profile.address.parse().ok()?, &proxy, false).ok()?
+    } else {
+        let mut cfg = config::build_test(profile, port);
+        cfg["inbounds"][0]["settings"]["accounts"] = serde_json::json!([{ "user": proxy.user, "pass": proxy.pass }]);
+        cfg
+    }.to_string();
 
     // With the helper up, a tunnel or the kill switch may be too, and only the cores' account
     // reaches the server directly.
     #[cfg(not(windows))]
     if crate::helper::running() {
-        return test_with_helper(cfg, &proxy, target).await;
+        return test_with_helper(cfg, &proxy, target, bridge).await;
     }
 
+    let bridge_exe = asset_dir.join(crate::xray::SING_BOX_EXE);
+    let exe = if bridge { bridge_exe.as_path() } else { exe };
     crate::xray::verify(exe).ok()?;
     let mut cmd = Command::new(exe);
-    cmd.args(["run", "-format", "json", "-c", "stdin:"])
-        .env("XRAY_LOCATION_ASSET", asset_dir)
-        .stdin(Stdio::piped())
+    if bridge {
+        cmd.args(["run", "-c", "stdin", "--disable-color"]);
+    } else {
+        cmd.args(["run", "-format", "json", "-c", "stdin:"]).env("XRAY_LOCATION_ASSET", asset_dir);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -70,16 +80,18 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
     let sent = stdin.write_all(cfg.as_bytes()).await.is_ok();
     drop(stdin);
 
-    let result = if sent && wait_ready(&mut child, port).await { measure(&proxy, target).await } else { None };
+    let result = if sent && wait_ready(&mut child, port).await { measure(&proxy, target, bridge).await } else { None };
     let _ = child.kill().await;
     result
 }
 
 #[cfg(not(windows))]
-async fn test_with_helper(config: String, proxy: &crate::probe::LocalProxy, target: &TestTarget) -> Option<u32> {
+async fn test_with_helper(config: String, proxy: &crate::probe::LocalProxy, target: &TestTarget, bridge: bool) -> Option<u32> {
     let port = proxy.port;
-    let test = tokio::task::spawn_blocking(move || crate::helper::start_test(config, port)).await.ok()??;
-    let result = measure(proxy, target).await;
+    let test = tokio::task::spawn_blocking(move || {
+        if bridge { crate::helper::start_bridge_test(config, port) } else { crate::helper::start_test(config, port) }
+    }).await.ok()??;
+    let result = measure(proxy, target, bridge).await;
     let _ = tokio::task::spawn_blocking(move || crate::helper::stop_test(test)).await;
     result
 }
@@ -101,7 +113,11 @@ async fn wait_ready(child: &mut Child, port: u16) -> bool {
 }
 
 /// Times one request through the local HTTP proxy on `port`.
-async fn measure(proxy: &crate::probe::LocalProxy, target: &TestTarget) -> Option<u32> {
+async fn measure(proxy: &crate::probe::LocalProxy, target: &TestTarget, bridge: bool) -> Option<u32> {
+    if bridge {
+        // The loopback listener can bind before the bridge can relay a request.
+        crate::probe::wait_for_server(target.0.as_str(), proxy, Duration::from_secs(20)).await.ok()?;
+    }
     crate::probe::measure(target.0.as_str(), proxy).await
 }
 

@@ -5,21 +5,24 @@ import { useT } from "./i18n";
 import { Icon, Segmented, Sheet, Switch } from "./ui";
 
 export type AddKind = "links" | "subscription" | "group";
+export type LibraryAction = "rename" | "delete" | "export" | "absoluteIp";
 
 export function LibraryDialog(props: {
-  action: "rename" | "delete" | "export";
+  action: LibraryAction;
   name: string;
+  absoluteEntryIp?: string | null;
   count?: number;
   opener: HTMLElement;
   onConfirm: (name: string) => Promise<boolean>;
   onClose: () => void;
 }) {
   const t = useT();
-  const [name, setName] = useState(props.name);
+  const editingIp = props.action === "absoluteIp";
+  const [name, setName] = useState(editingIp ? props.absoluteEntryIp ?? "" : props.name);
   const [working, setWorking] = useState(false);
   const rename = props.action === "rename";
   const deleting = props.action === "delete";
-  const label = t(rename ? "renameItem" : deleting ? "deleteServer" : "exportConfigs");
+  const label = t(editingIp ? "absoluteEntryIp" : rename ? "renameItem" : deleting ? "deleteServer" : "exportConfigs");
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (working || (rename && !name.trim())) return;
@@ -34,7 +37,14 @@ export function LibraryDialog(props: {
     <Sheet dialog title={deleting && props.count !== undefined ? t("deleteGroup") : label} returnFocusTo={props.opener}
       onClose={() => { if (!working) props.onClose(); }}>
       <form onSubmit={submit}>
-        {rename ? (
+        {editingIp ? (
+          <label className="stack-field">
+            <span dir="auto">{props.name}</span>
+            <input autoFocus className="input full ltr-input" aria-label={label} autoComplete="off" spellCheck={false}
+              maxLength={45} value={name} onChange={(event) => setName(event.target.value)} />
+            <span className="hint">{t("absoluteEntryIpHint")}</span>
+          </label>
+        ) : rename ? (
           <label className="stack-field">
             <span>{t("name")}</span>
             <input autoFocus className="input full" maxLength={60} value={name} onChange={(event) => setName(event.target.value)} />
@@ -48,7 +58,7 @@ export function LibraryDialog(props: {
         <div className="sheet-actions">
           <button type="button" className="btn" disabled={working} onClick={props.onClose}>{t("cancel")}</button>
           <button type="submit" className={deleting ? "btn danger" : "btn primary"} disabled={working || (rename && !name.trim())}>
-            {t(rename ? "save" : deleting ? "deleteServer" : "copy")}
+            {t(rename || editingIp ? "save" : deleting ? "deleteServer" : "copy")}
           </button>
         </div>
       </form>
@@ -135,16 +145,17 @@ export function AddSheet(props: {
           <button type="button" className="btn small import-file-button" disabled={working} onClick={() => fileInput.current?.click()}>
             {Icon.down()}{t("chooseConfigFile")}
           </button>
-          <input type="file" hidden ref={fileInput} onChange={async (event) => {
+          <input type="file" multiple hidden ref={fileInput} onChange={async (event) => {
             const files = Array.from(event.target.files ?? []);
             event.target.value = "";
             if (!files.length) return;
             setFileError(null);
             setWorking(true);
             try {
-              const text = await readImportFiles(files);
+              const { text, warnings } = await readImportFiles(files, t);
               if (text) setLinks(text);
-              else setFileError(t("dropEmpty"));
+              if (warnings.length) setFileError(warnings.join(" "));
+              else if (!text) setFileError(t("dropEmpty"));
             } catch (error) {
               setFileError(t(importFileError(error)));
             } finally {

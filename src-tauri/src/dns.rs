@@ -51,57 +51,163 @@ pub async fn ping(address: &str, proxy: Option<&crate::probe::LocalProxy>) -> Re
 /// Encrypted resolvers reached by IP, so finding them needs no DNS of its own. Three operators,
 /// so one being blocked or down doesn't send the lookup to the network's DNS.
 const BOOTSTRAP_DOH: [&str; 3] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://9.9.9.9/dns-query"];
-/// Kept short: if DoH is blocked, connecting falls back without much delay.
+/// Official backup IPs, with the resolver's hostname for TLS. Never use system DNS
+/// to resolve the hostname of a bootstrap resolver.
+pub(crate) const BOOTSTRAP_BACKUPS: [(&str, &str, &str, std::net::Ipv4Addr); 2] = [
+    ("Cloudflare backup", "https://one.one.one.one/dns-query", "one.one.one.one", std::net::Ipv4Addr::new(1, 0, 0, 1)),
+    ("Google backup", "https://dns.google/dns-query", "dns.google", std::net::Ipv4Addr::new(8, 8, 4, 4)),
+];
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Absolute cannot fall back to the system resolver, so a slow TLS handshake gets more time.
+const ABSOLUTE_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// The server's IPv4 addresses over DNS-over-HTTPS, before the tunnel exists: the network's
-/// own DNS doesn't see the name and can't hand back a fake answer. All resolvers are asked at
-/// once and the first useful answer wins. Empty if none answers in time.
-pub async fn resolve_bootstrap(name: &str, proxy: Option<&crate::probe::LocalProxy>) -> Vec<std::net::IpAddr> {
-    let valid = !name.is_empty()
+fn bootstrap_name(name: &str) -> Option<&str> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    (!name.is_empty()
         && name.len() <= 253
-        && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    if !valid {
-        return Vec::new();
+        && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))).then_some(name)
+}
+
+/// Read only the DNS Client cache. No packet is sent, even if Windows has no entry.
+#[cfg(windows)]
+pub(crate) fn cached_public_address(name: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::NetworkManagement::Dns::*;
+
+    let name: Vec<u16> = bootstrap_name(name)?.encode_utf16().chain([0]).collect();
+    let options = DNS_QUERY_NO_WIRE_QUERY | DNS_QUERY_TREAT_AS_FQDN | DNS_QUERY_NO_MULTICAST
+        | DNS_QUERY_NO_NETBT | DNS_QUERY_NO_HOSTS_FILE | DNS_QUERY_NO_LOCAL_NAME;
+    for kind in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+        let mut records = null_mut();
+        // DnsQuery_W returns a list owned by dnsapi; the record's union follows its type tag.
+        let ip = unsafe {
+            let status = DnsQuery_W(name.as_ptr(), kind, options, null_mut(), &mut records, null_mut());
+            let mut found = None;
+            if status == 0 {
+                let mut record = records;
+                while let Some(item) = record.as_ref() {
+                    if item.wType == kind && item.dwTtl > 0 && (item.Flags.DW & 3) == DNSREC_ANSWER {
+                        let ip = if kind == DNS_TYPE_A {
+                            IpAddr::V4(Ipv4Addr::from(item.Data.A.IpAddress.to_ne_bytes()))
+                        } else {
+                            IpAddr::V6(Ipv6Addr::from(item.Data.AAAA.Ip6Address.IP6Byte))
+                        };
+                        if crate::netinfo::is_public(ip) {
+                            found = Some(ip);
+                            break;
+                        }
+                    }
+                    record = item.pNext;
+                }
+            }
+            if !records.is_null() { DnsFree(records.cast(), DnsFreeRecordList); }
+            found
+        };
+        if ip.is_some() { return ip; }
     }
-    let mut client = reqwest::Client::builder().timeout(BOOTSTRAP_TIMEOUT).redirect(reqwest::redirect::Policy::none());
+    None
+}
+
+/// Resolve a public address by DoH. A private answer from one resolver must not win the race.
+pub async fn resolve_bootstrap(name: &str, proxy: Option<&crate::probe::LocalProxy>, ipv4: Option<bool>, strict: bool) -> Result<std::net::IpAddr, String> {
+    let name = bootstrap_name(name).ok_or("invalid DNS hostname")?;
+    let limit = if strict { ABSOLUTE_BOOTSTRAP_TIMEOUT } else { BOOTSTRAP_TIMEOUT };
+    let include_backups = strict && proxy.is_none();
+    let mut client = reqwest::Client::builder().no_proxy().timeout(limit).redirect(reqwest::redirect::Policy::none());
+    if strict {
+        // Validate against local roots without Schannel's out-of-band certificate retrieval.
+        client = client.use_rustls_tls();
+    }
+    if include_backups {
+        for (_, _, host, ip) in BOOTSTRAP_BACKUPS {
+            client = client.resolve(host, std::net::SocketAddr::from((ip, 443)));
+        }
+    }
     client = match proxy.map(|p| p.for_reqwest()) {
         Some(Ok(p)) => client.proxy(p),
-        Some(Err(_)) => return Vec::new(),
-        None => client.no_proxy(),
+        Some(Err(_)) => return Err("invalid local probe proxy".into()),
+        None => client,
     };
-    let Ok(client) = client.build() else { return Vec::new() };
-    let packet = std::sync::Arc::new(query_packet(name));
-    let query = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(packet.as_slice());
-    let (tx, mut rx) = tokio::sync::mpsc::channel(BOOTSTRAP_DOH.len());
-    for server in BOOTSTRAP_DOH {
-        let (client, url, tx) = (client.clone(), format!("{server}?dns={query}"), tx.clone());
-        let packet = packet.clone();
-        tauri::async_runtime::spawn(async move {
-            let ask = async {
-                let resp = client.get(url).header("accept", "application/dns-message").send().await.ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let response = crate::probe::bounded_body(resp, MAX_DNS_BODY).await?;
-                if !matches_question(&response, &packet) { return None; }
-                let ips = a_records(&response)?;
-                (!ips.is_empty()).then_some(ips)
-            };
-            let _ = tx.send(ask.await).await;
-        });
+    let client = client.build().map_err(|_| "unable to initialise the HTTPS client")?;
+    let kinds: &[u16] = match ipv4 {
+        Some(true) => &[1],
+        Some(false) => &[28],
+        None => &[1, 28],
+    };
+    let mut requests = tokio::task::JoinSet::new();
+    for &kind in kinds {
+        let packet = query_packet_for(name, kind);
+        let query = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&packet);
+        let primary = ["Cloudflare", "Google", "Quad9"].into_iter().zip(BOOTSTRAP_DOH);
+        let backup = BOOTSTRAP_BACKUPS.into_iter().filter(|_| include_backups).map(|(label, url, _, _)| (label, url));
+        for (provider, server) in primary.chain(backup) {
+            let (client, url, packet) = (client.clone(), format!("{server}?dns={query}"), packet.clone());
+            requests.spawn(async move {
+                let result = async {
+                    let resp = client.get(url).header("accept", "application/dns-message").send().await
+                        .map_err(|e| bootstrap_https_error(&e).to_owned())?;
+                    if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status().as_u16())); }
+                    let response = crate::probe::bounded_body(resp, MAX_DNS_BODY).await.ok_or("unreadable DNS response")?;
+                    public_bootstrap_answer(&response, &packet, kind).map_err(str::to_owned)
+                }.await;
+                result.map_err(|e| format!("{provider} {}: {e}", if kind == 1 { "A" } else { "AAAA" }))
+            });
+        }
     }
-    drop(tx);
-    let first = tokio::time::timeout(BOOTSTRAP_TIMEOUT, async {
-        while let Some(answer) = rx.recv().await {
-            if answer.is_some() {
-                return answer;
+    let mut alternate = None;
+    let mut errors = Vec::new();
+    let preferred = tokio::time::timeout(limit + Duration::from_millis(100), async {
+        while let Some(result) = requests.join_next().await {
+            match result {
+                Ok(Ok(ip)) if ipv4.is_some() || ip.is_ipv4() => return Some(ip),
+                Ok(Ok(ip)) => { alternate.get_or_insert(ip); }
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push("DNS request interrupted".into()),
             }
         }
         None
     })
     .await;
-    first.ok().flatten().unwrap_or_default().into_iter().map(std::net::IpAddr::V4).collect()
+    if preferred.is_err() { errors.push("DNS bootstrap timed out".into()); }
+    preferred.ok().flatten().or(alternate).ok_or_else(|| {
+        errors.sort_unstable();
+        errors.join("; ")
+    })
+}
+
+fn bootstrap_https_error(error: &reqwest::Error) -> &'static str {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if let Some(message) = match io.kind() {
+                std::io::ErrorKind::PermissionDenied => Some("HTTPS socket access denied"),
+                std::io::ErrorKind::ConnectionReset => Some("HTTPS connection reset"),
+                std::io::ErrorKind::ConnectionRefused => Some("HTTPS connection refused"),
+                std::io::ErrorKind::NetworkUnreachable => Some("HTTPS network unreachable"),
+                std::io::ErrorKind::HostUnreachable => Some("HTTPS host unreachable"),
+                std::io::ErrorKind::InvalidData => Some("TLS validation or handshake failed"),
+                _ => None,
+            } { return message; }
+        }
+        source = cause.source();
+    }
+    if error.is_timeout() { "HTTPS request timed out" } else { "HTTPS connection or TLS failed" }
+}
+
+fn public_bootstrap_answer(response: &[u8], question: &[u8], kind: u16) -> Result<std::net::IpAddr, &'static str> {
+    if !matches_question(response, question) { return Err("DNS question mismatch"); }
+    match response[3] & 15 {
+        0 => {}
+        2 => return Err("DNS SERVFAIL"),
+        3 => return Err("DNS NXDOMAIN"),
+        5 => return Err("DNS refused"),
+        _ => return Err("DNS error response"),
+    }
+    let records = address_records(response, kind).ok_or("malformed or truncated DNS response")?;
+    let error = if records.is_empty() { "no address record" } else { "no public address" };
+    records.into_iter().find(|ip| crate::netinfo::is_public(*ip)).ok_or(error)
 }
 
 /// Asks whether `name` (an address on a DNS blocklist, like `4.3.2.1.bl.example.org`) is listed.
@@ -144,8 +250,15 @@ fn blocklist_answer(packet: &[u8]) -> Option<bool> {
 
 /// The IPv4 addresses (type A) in a DNS response. A malformed message is unknown, not empty.
 fn a_records(packet: &[u8]) -> Option<Vec<std::net::Ipv4Addr>> {
+    Some(address_records(packet, 1)?.into_iter().filter_map(|ip| match ip {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }).collect())
+}
+
+fn address_records(packet: &[u8], query_kind: u16) -> Option<Vec<std::net::IpAddr>> {
     let mut ips = Vec::new();
-    if !is_answer(packet) {
+    if !is_answer(packet) || packet[2] & 0x02 != 0 {
         return None;
     }
     let count = |i: usize| u16::from_be_bytes([packet[i], packet[i + 1]]) as usize;
@@ -173,9 +286,13 @@ fn a_records(packet: &[u8]) -> Option<Vec<std::net::Ipv4Addr>> {
         let head = packet.get(next..next + 10)?;
         let (kind, len) = (u16::from_be_bytes([head[0], head[1]]), u16::from_be_bytes([head[8], head[9]]) as usize);
         let data = packet.get(next + 10..next + 10 + len)?;
-        if kind == 1 && head[2..4] == [0, 1] {
-            if len != 4 { return None; }
-            ips.push(std::net::Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        if kind == query_kind && head[2..4] == [0, 1] {
+            let ip = match kind {
+                1 => std::net::IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
+                28 => std::net::IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
+                _ => return None,
+            };
+            ips.push(ip);
         }
         i = next + 10 + len;
     }
@@ -184,13 +301,19 @@ fn a_records(packet: &[u8]) -> Option<Vec<std::net::Ipv4Addr>> {
 
 /// A standard DNS query for the A record of `name`.
 fn query_packet(name: &str) -> Vec<u8> {
+    query_packet_for(name, 1)
+}
+
+fn query_packet_for(name: &str, kind: u16) -> Vec<u8> {
     // Header: id 0, recursion desired, one question.
     let mut packet = vec![0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         packet.push(label.len() as u8);
         packet.extend_from_slice(label.as_bytes());
     }
-    packet.extend_from_slice(&[0, 0, 1, 0, 1]); // root, type A, class IN
+    packet.push(0);
+    packet.extend_from_slice(&kind.to_be_bytes());
+    packet.extend_from_slice(&[0, 1]); // class IN
     packet
 }
 
@@ -246,5 +369,39 @@ mod tests {
             let _ = a_records(&p[..cut]);
         }
         assert!(a_records(&[0, 0, 0x81, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 7]).is_none());
+    }
+
+    #[test]
+    fn bootstrap_answers_require_a_matching_question_and_public_address() {
+        let response = |question: &[u8], kind: u16, answers: &[&[u8]]| {
+            let mut packet = question.to_vec();
+            packet[2] = 0x81;
+            packet[3] = 0x80;
+            packet[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
+            for data in answers {
+                packet.extend([0xc0, 12]);
+                packet.extend(kind.to_be_bytes());
+                packet.extend([0, 1, 0, 0, 0, 60]);
+                packet.extend((data.len() as u16).to_be_bytes());
+                packet.extend(*data);
+            }
+            packet
+        };
+        let v4 = query_packet("example.test");
+        let private = &[10, 0, 0, 1];
+        let public = &[1, 1, 1, 1];
+        assert_eq!(public_bootstrap_answer(&response(&v4, 1, &[private]), &v4, 1), Err("no public address"));
+        assert_eq!(public_bootstrap_answer(&response(&v4, 1, &[private, public]), &v4, 1), Ok((*public).into()));
+
+        let v6 = query_packet_for("example.test", 28);
+        let ip6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let answer = response(&v6, 28, &[&ip6.octets()]);
+        assert_eq!(public_bootstrap_answer(&answer, &v6, 28), Ok(ip6.into()));
+        assert_eq!(public_bootstrap_answer(&answer, &v4, 1), Err("DNS question mismatch"));
+        assert_eq!(public_bootstrap_answer(&answer[..answer.len() - 1], &v6, 28), Err("malformed or truncated DNS response"));
+        let mut missing = response(&v4, 1, &[]);
+        assert_eq!(public_bootstrap_answer(&missing, &v4, 1), Err("no address record"));
+        missing[3] |= 3;
+        assert_eq!(public_bootstrap_answer(&missing, &v4, 1), Err("DNS NXDOMAIN"));
     }
 }

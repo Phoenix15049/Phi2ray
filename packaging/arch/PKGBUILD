@@ -2,7 +2,7 @@
 # this from the fresh .deb. For a manual build, place it next to this file and set
 # PHI2RAY_DEB_SHA256 to the matching digest from the verified release.
 pkgname=phi2ray-bin
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
 pkgdesc='A small, careful Xray client: VPN mode, kill switch, split tunnelling and subscriptions'
 arch=('x86_64')

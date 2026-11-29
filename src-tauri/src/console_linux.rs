@@ -4,20 +4,22 @@
 //! command has nothing more to give them than they could read by themselves.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::ipc::{socket_path, Reply, MAX_REQUEST};
+use super::append_request;
+use crate::ipc::{socket_path, Reply};
 
 /// Answers one request through the given sender; true if the app should then quit.
-pub type Handler = Box<dyn Fn(&[u8], &mut dyn FnMut(&Reply)) -> bool + Send + Sync>;
+pub type Handler = Box<dyn Fn(&[u8], &AtomicBool, &mut dyn FnMut(&Reply)) -> bool + Send + Sync>;
 
 /// What the socket does with requests, kept apart from the app so it can be tested alone.
 pub struct Hooks {
@@ -26,18 +28,50 @@ pub struct Hooks {
     pub log: Box<dyn Fn(String) + Send + Sync>,
 }
 
-/// Requests handled at once; more get a "busy" answer instead of a thread each.
+/// Requests handled at once; any additional clients are disconnected.
 const MAX_CLIENTS: usize = 4;
 /// A tool that connects but doesn't send its request in time is dropped.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Listening {
     path: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
+}
+
+#[derive(Default)]
+struct Stop {
+    stopped: AtomicBool,
+    clients: Mutex<Vec<Weak<UnixStream>>>,
+}
+
+impl Stop {
+    fn track(&self, client: UnixStream) -> Option<Arc<UnixStream>> {
+        let mut clients = self.clients.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) { return None; }
+        clients.retain(|client| client.strong_count() != 0);
+        let client = Arc::new(client);
+        clients.push(Arc::downgrade(&client));
+        Some(client)
+    }
+
+    fn cancel(&self) {
+        let mut clients = self.clients.lock().unwrap();
+        self.stopped.store(true, Ordering::Release);
+        for client in clients.drain(..).filter_map(|client| client.upgrade()) {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 static LISTENING: Mutex<Option<Listening>> = Mutex::new(None);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Worker;
+impl Drop for Worker {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn own_uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -66,7 +100,7 @@ fn start_at(hooks: Hooks, path: PathBuf) -> Result<(), String> {
     let listener = UnixListener::bind(&path).map_err(error)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(error)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop::default());
     let flag = stop.clone();
     thread::spawn(move || accept(Arc::new(hooks), listener, flag));
     *listening = Some(Listening { path, stop });
@@ -74,33 +108,37 @@ fn start_at(hooks: Hooks, path: PathBuf) -> Result<(), String> {
 }
 
 pub fn stop() {
-    let Some(listening) = LISTENING.lock().unwrap().take() else { return };
-    listening.stop.store(true, Ordering::SeqCst);
+    let mut current = LISTENING.lock().unwrap();
+    let Some(listening) = current.take() else { return };
+    listening.stop.cancel();
     // Wake the waiting thread by connecting once; it sees the flag and closes the socket.
     let _ = UnixStream::connect(&listening.path);
     let _ = fs::remove_file(&listening.path);
 }
 
-fn accept(hooks: Arc<Hooks>, listener: UnixListener, stop: Arc<AtomicBool>) {
+fn accept(hooks: Arc<Hooks>, listener: UnixListener, stop: Arc<Stop>) {
     for client in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
+        if stop.stopped.load(Ordering::Acquire) {
             return;
         }
-        let Ok(mut client) = client else { continue };
+        let Ok(client) = client else { continue };
         if peer_uid(&client) != Some(own_uid()) {
             (hooks.log)("[app] Console control: refused a connection from another account".into());
             continue;
         }
         if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
-            let _ = reply(&mut client, &Reply::Failed { error: "Phi2ray is busy with other commands. Try again.".into() });
             continue;
         }
+        let worker = Worker;
+        let Some(client) = stop.track(client) else { return };
         let hooks = hooks.clone();
-        thread::spawn(move || {
-            serve(&hooks, client);
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        let stop = stop.clone();
+        let spawn = thread::Builder::new().spawn(move || {
+            let _worker = worker;
+            serve(&hooks, client, &stop.stopped);
         });
+        drop(spawn);
     }
 }
 
@@ -114,12 +152,14 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     (result == 0).then_some(credentials.uid)
 }
 
-fn serve(hooks: &Hooks, mut client: UnixStream) {
-    let Some(request) = read_request(&mut client) else { return };
+fn serve(hooks: &Hooks, client: Arc<UnixStream>, stopped: &AtomicBool) {
+    let mut stream = client.as_ref();
+    let Some(request) = read_request(&mut stream) else { return };
+    if stopped.load(Ordering::Acquire) { return; }
     let mut gone = false;
-    let quit = (hooks.handle)(&request, &mut |r| {
+    let quit = (hooks.handle)(&request, stopped, &mut |r| {
         // Once the tool is gone (Ctrl+C), the rest of the answer has nowhere to go.
-        if !gone && reply(&mut client, r).is_err() {
+        if !gone && reply(&mut stream, r).is_err() {
             gone = true;
         }
     });
@@ -130,34 +170,38 @@ fn serve(hooks: &Hooks, mut client: UnixStream) {
 }
 
 /// One line, with a time limit so a client that never sends can't hold a thread.
-fn read_request(client: &mut UnixStream) -> Option<Vec<u8>> {
-    let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
+fn read_request(client: &mut &UnixStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut data = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return None; }
         client.set_read_timeout(Some(remaining)).ok()?;
         let n = client.read(&mut buf).ok()?;
         if n == 0 {
             return None;
         }
-        data.extend_from_slice(&buf[..n]);
-        if let Some(end) = data.iter().position(|&b| b == b'\n') {
-            data.truncate(end);
+        if append_request(&mut data, &buf[..n])? {
             return Some(data);
-        }
-        if data.len() > MAX_REQUEST {
-            return None;
         }
     }
 }
 
-fn reply(client: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
-    client.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    let mut line = serde_json::to_vec(reply).unwrap_or_default();
+fn reply(client: &mut &UnixStream, reply: &Reply) -> io::Result<()> {
+    let mut line = serde_json::to_vec(reply)?;
     line.push(b'\n');
-    client.write_all(&line)
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut data = line.as_slice();
+    while !data.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(ErrorKind::TimedOut.into()); }
+        client.set_write_timeout(Some(remaining))?;
+        let n = client.write(data)?;
+        if n == 0 { return Err(ErrorKind::WriteZero.into()); }
+        data = &data[n..];
+    }
+    Ok(())
 }
 
 /// Packages put the command in `/usr/bin`. An AppImage has it inside, so while the setting is on
@@ -194,11 +238,25 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     #[test]
+    fn cancellation_releases_tracked_sockets_and_expires_the_epoch() {
+        let stop = Stop::default();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let server = stop.track(server).unwrap();
+        stop.cancel();
+        assert!(stop.stopped.load(Ordering::Acquire));
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert!(stop.track(UnixStream::pair().unwrap().0).is_none());
+        assert!(!Stop::default().stopped.load(Ordering::Acquire));
+        drop(server);
+    }
+
+    #[test]
     fn the_console_socket_answers_and_stops() {
         let folder = std::env::temp_dir().join(format!("phi2ray-console-{}", std::process::id()));
         let path = folder.join("console.sock");
         let hooks = Hooks {
-            handle: Box::new(|request, send| {
+            handle: Box::new(|request, _, send| {
                 assert_eq!(request, b"hello");
                 send(&Reply::Done { data: serde_json::json!("hi") });
                 false

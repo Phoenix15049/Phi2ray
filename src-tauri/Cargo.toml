@@ -1,6 +1,6 @@
 [package]
 name = "phi2ray"
-version = "0.2.3"
+version = "0.2.4"
 description = "A small, careful Xray client for Windows and Linux: VPN mode, kill switch, split tunnelling and subscriptions."
 authors = ["M.R. Yadollahi"]
 license = "MIT"
@@ -42,11 +42,11 @@ rand = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1", features = ["net", "time", "process", "sync", "io-util"] }
+zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = { version = "0.14.3", default-features = false, optional = true }
 
-# Subscriptions and lookups. native-tls uses Windows' own TLS (SChannel), so no extra crypto is
-# bundled there. On Linux rustls with the system's certificates avoids depending on one OpenSSL
-# version, which differs from one distribution to the next.
+# Windows uses SChannel for general HTTPS and rustls for protected DNS bootstrap.
+# On Linux rustls with the system's certificates avoids depending on a specific OpenSSL version.
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip"] }
 libc = "0.2"
@@ -54,7 +54,7 @@ chacha20poly1305 = "0.10"
 secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "rustls-tls-native-roots", "gzip"] }
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
@@ -63,6 +63,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Security_Cryptography",
   "Win32_System_Com",
   "Win32_Networking_WinInet",
+  "Win32_NetworkManagement_Dns",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_NetworkManagement_WindowsFilteringPlatform",

@@ -293,7 +293,9 @@ mod imp {
                     let mut blob = null_mut();
                     check(FwpmGetAppIdFromFileName0(wide(path.as_os_str()).as_ptr(), &mut blob), "identify DNS bootstrap app")?;
                     let result: Result<(), String> = (|| {
-                        for ip in [Ipv4Addr::new(1,1,1,1), Ipv4Addr::new(8,8,8,8), Ipv4Addr::new(9,9,9,9)] {
+                        let primary = [Ipv4Addr::new(1,1,1,1), Ipv4Addr::new(8,8,8,8), Ipv4Addr::new(9,9,9,9)];
+                        let backups = crate::dns::BOOTSTRAP_BACKUPS.into_iter().map(|(_, _, _, ip)| ip);
+                        for ip in primary.into_iter().chain(backups) {
                             let mut remote = v4_mask((ip,32));
                             f.add(14, FWP_ACTION_PERMIT, &mut [blob_condition(FWPM_CONDITION_ALE_APP_ID,blob),
                                 sd_condition(FWPM_CONDITION_ALE_USER_ID,elevated), u8_condition(FWPM_CONDITION_IP_PROTOCOL,6),

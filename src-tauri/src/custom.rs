@@ -34,8 +34,15 @@ fn text(v: &Value, key: &str) -> String {
 }
 
 pub(super) fn profile(root: &Value) -> Result<Profile, String> {
+    if root["format"] == "openvpn" {
+        let config = root["config"].as_str().ok_or("Missing OpenVPN profile text.")?;
+        return super::openvpn::parse_config(config, root["remarks"].as_str().unwrap_or_default());
+    }
     if root["v"].is_u64() && root["d"].is_string() && root.as_object().is_some_and(|o| o.len() == 2) {
         return Err("This looks like a SocksHTTP container. Use a SOCKS5 link or standard Xray JSON.".into());
+    }
+    if singbox::is_config(root) {
+        return singbox::profile(root);
     }
     let outbound = if let Some(outbounds) = root.get("outbounds") {
         let candidates: Vec<_> = outbounds.as_array().ok_or("outbounds must be a list")?.iter()
@@ -51,6 +58,8 @@ pub(super) fn profile(root: &Value) -> Result<Profile, String> {
         Some("shadowsocks") => Protocol::Shadowsocks,
         Some("http") => Protocol::Http,
         Some("socks") => Protocol::Socks,
+        Some("hysteria") => Protocol::Hysteria,
+        Some("masque") => Protocol::Masque,
         Some("wireguard") => Protocol::Wireguard,
         _ => return Err("unsupported outbound protocol".into()),
     };
@@ -87,8 +96,6 @@ pub(super) fn profile(root: &Value) -> Result<Profile, String> {
     let port = settings["port"].as_u64().or_else(|| settings["port"].as_str()?.parse().ok())
         .filter(|&p| p > 0 && p <= u16::MAX as u64).ok_or("invalid server port")? as u16;
     settings["port"] = json!(port);
-    let secret = text(&settings, if matches!(protocol, Protocol::Vless | Protocol::Vmess) { "id" } else { "password" });
-    if secret.is_empty() && !matches!(protocol, Protocol::Http | Protocol::Socks) { return Err("missing id/password".into()); }
     let method = text(&settings, match protocol { Protocol::Vless => "encryption", Protocol::Vmess => "security", _ => "method" });
     if protocol == Protocol::Vless && method.is_empty() { settings["encryption"] = json!("none"); }
     let mut options = outbound.get("streamSettings").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
@@ -96,11 +103,27 @@ pub(super) fn profile(root: &Value) -> Result<Profile, String> {
         return Err("set the main server address/port in outbound settings, not streamSettings".into());
     }
     normalize_stream(&mut options, 0)?;
+    let secret = if protocol == Protocol::Hysteria {
+        super::hysteria::validate(&settings, &options)?
+    } else if protocol == Protocol::Masque {
+        validate_masque(&settings, &options)?;
+        String::new()
+    } else {
+        if options["network"] == "hysteria" || options.get("hysteriaSettings").is_some() {
+            return Err("The Hysteria transport requires a Hysteria 2 outbound.".into());
+        }
+        if options["network"] == "masque" || options.get("masqueSettings").is_some() {
+            return Err("The MASQUE transport requires a MASQUE outbound.".into());
+        }
+        let secret = text(&settings, if matches!(protocol, Protocol::Vless | Protocol::Vmess) { "id" } else { "password" });
+        if secret.is_empty() && !matches!(protocol, Protocol::Http | Protocol::Socks) { return Err("missing id/password".into()); }
+        secret
+    };
     let network = text(&options, "network");
     let security = text(&options, "security");
     let transport = &options[match network.as_str() {
         "xhttp" => "xhttpSettings", "ws" => "wsSettings", "grpc" => "grpcSettings",
-        "httpupgrade" => "httpupgradeSettings", "kcp" => "kcpSettings", _ => "tcpSettings",
+        "httpupgrade" => "httpupgradeSettings", "kcp" => "kcpSettings", "masque" => "masqueSettings", _ => "tcpSettings",
     }];
     let secure = &options[if security == "reality" { "realitySettings" } else { "tlsSettings" }];
     let host = or(&text(transport, "host"), transport["headers"]["Host"].as_str().unwrap_or_default());
@@ -110,6 +133,7 @@ pub(super) fn profile(root: &Value) -> Result<Profile, String> {
         options: Some(options), ..Default::default()
     };
     let mux = outbound.get("mux").filter(|v| !v.is_null()).cloned();
+    if protocol == Protocol::Masque && mux.is_some() { return Err("MASQUE does not support mux.".into()); }
     if mux.as_ref().is_some_and(|v| !v.is_object()) { return Err("mux must be an object".into()); }
     if let Some(mux) = &mux { check_local_access(mux)?; }
     Ok(Profile {
@@ -120,8 +144,81 @@ pub(super) fn profile(root: &Value) -> Result<Profile, String> {
     })
 }
 
+fn validate_masque(settings: &Value, stream: &Value) -> Result<(), String> {
+    use crate::helper_protocol::singbox_options::{host, keys};
+    if !keys(settings, &["address", "port", "remoteDNS"])
+        || !settings["address"].as_str().is_some_and(host)
+        || settings.get("remoteDNS").is_some_and(|value| !value.as_array().is_some_and(|list| {
+            !list.is_empty() && list.len() <= 8 && list.iter().all(|ip| ip.as_str().is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()))
+        }))
+        || stream["network"] != "masque" || stream["security"] != "tls"
+        || !keys(stream, &["network", "security", "masqueSettings", "tlsSettings"])
+    {
+        return Err("MASQUE requires one CONNECT-IP server with a verified TLS transport.".into());
+    }
+    let clean = |v: &Value| v.as_str().is_some_and(|s| s.len() <= 4096 && !s.chars().any(char::is_control));
+    if let Some(transport) = stream.get("masqueSettings") {
+        if !keys(transport, &["host", "path", "user", "pass", "headers"])
+            || transport.get("host").is_some_and(|v| !v.as_str().is_some_and(|s| {
+                Url::parse(&format!("https://{s}")).is_ok_and(|u| u.username().is_empty() && u.password().is_none()
+                    && u.path() == "/" && !s.contains(['/', '\\', '@', '?', '#']) && !s.chars().any(char::is_whitespace))
+            }))
+            || transport.get("path").is_some_and(|v| !clean(v) || !v.as_str().unwrap().starts_with('/'))
+            || transport.get("user").is_some_and(|v| !clean(v) || v.as_str().unwrap().contains(':'))
+            || transport.get("pass").is_some_and(|v| !clean(v))
+            || transport.get("headers").is_some_and(|v| !v.as_object().is_some_and(|headers| headers.len() <= 16
+                && headers.iter().all(|(key, value)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !key.eq_ignore_ascii_case("host") && !key.eq_ignore_ascii_case("capsule-protocol") && clean(value))))
+        {
+            return Err("Unsupported MASQUE request options.".into());
+        }
+    }
+    if let Some(tls) = stream.get("tlsSettings") {
+        if !keys(tls, &["serverName", "alpn", "fingerprint", "pinnedPeerCertSha256", "allowInsecure"])
+            || tls.get("allowInsecure").is_some_and(|v| v != false)
+            || tls.get("serverName").is_some_and(|v| !v.as_str().is_some_and(|s| s.is_empty() || host(s)))
+            || tls.get("alpn").is_some_and(|v| !v.as_array().is_some_and(|a| a.len() <= 2 &&
+                a.iter().all(|p| matches!(p.as_str(), Some("h2" | "h3")))))
+            || tls.get("fingerprint").is_some_and(|v| !v.is_string())
+            || tls.get("pinnedPeerCertSha256").is_some_and(|v| !clean(v))
+        {
+            return Err("Unsupported MASQUE TLS options.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn masque_preserves_tls_identity_when_the_outer_ip_is_pinned() {
+    let mut input = json!({
+        "protocol": "masque", "settings": {"address": "server.example", "port": 443, "remoteDNS": ["1.1.1.1"]},
+        "streamSettings": {"method": "masque", "security": "tls",
+            "tlsSettings": {"alpn": ["h3"]},
+            "masqueSettings": {"path": "/.well-known/masque/ip/{target}/{ipproto}/", "user": "user", "pass": "pass"}
+        }
+    });
+    let imported = profile(&input).unwrap().validated().unwrap();
+    let pinned = crate::connection::pin_address(&imported, "192.0.2.10".parse().unwrap());
+    let json = crate::config::for_export(&pinned);
+    assert_eq!(json["outbounds"][0]["settings"]["address"], "192.0.2.10");
+    assert_eq!(json["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"], "server.example");
+    assert_eq!(json["outbounds"][0]["streamSettings"]["masqueSettings"]["path"], "/.well-known/masque/ip/{target}/{ipproto}/");
+    input["streamSettings"]["tlsSettings"]["allowInsecure"] = json!(true);
+    assert!(profile(&input).is_err());
+}
+
 /// Reapply the import rules to stored profiles before passing their options to a core.
 pub(super) fn validate_saved(saved: &Profile) -> Result<Profile, String> {
+    if saved.protocol == Protocol::Openvpn {
+        let config = saved.outbound_settings.as_ref().and_then(|v| v["config"].as_str())
+            .ok_or("Missing OpenVPN profile text.")?;
+        let mut profile = super::openvpn::parse_config(config, &saved.name)?;
+        profile.id.clone_from(&saved.id);
+        profile.group_id.clone_from(&saved.group_id);
+        profile.library = saved.library.clone();
+        return Ok(profile);
+    }
     let mut candidate = saved.clone();
     if candidate.protocol == Protocol::Wireguard {
         wireguard::parse_json(&json!({"settings": &candidate.outbound_settings}), &candidate.name)?;
@@ -147,7 +244,7 @@ fn normalize_stream(v: &mut Value, depth: usize) -> Result<(), String> {
     // Unknown stream features can introduce a second endpoint or access local files.
     const KEYS: &[&str] = &["address", "port", "network", "method", "security", "tlsSettings", "realitySettings",
         "rawSettings", "tcpSettings", "splithttpSettings", "xhttpSettings", "kcpSettings", "grpcSettings",
-        "wsSettings", "httpupgradeSettings", "sockopt"];
+        "wsSettings", "httpupgradeSettings", "hysteriaSettings", "masqueSettings", "sockopt"];
     if object.keys().any(|k| !KEYS.contains(&k.as_str())) { return Err("unsupported streamSettings option".into()); }
     object.retain(|_, v| !v.is_null());
     for (key, value) in object.iter() {
@@ -158,7 +255,12 @@ fn normalize_stream(v: &mut Value, depth: usize) -> Result<(), String> {
         }
     }
     let network = normalize_network(object.get("method").or_else(|| object.get("network")).and_then(Value::as_str).unwrap_or_default());
-    if !matches!(network.as_str(), "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp" | "kcp") {
+    if depth > 0 && (matches!(network.as_str(), "hysteria" | "masque") ||
+        object.contains_key("hysteriaSettings") || object.contains_key("masqueSettings"))
+    {
+        return Err("Hysteria and MASQUE transports are not supported for XHTTP downloads.".into());
+    }
+    if !matches!(network.as_str(), "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp" | "kcp" | "hysteria" | "masque") {
         return Err("transport is not supported by this app/core (use TCP, WS, gRPC, HTTPUpgrade, XHTTP or KCP)".into());
     }
     object.remove("method");
@@ -279,6 +381,9 @@ fn check_local_access(v: &Value) -> Result<(), String> {
 }
 
 pub(super) fn link_options(s: &mut Stream, q: &HashMap<String, String>) -> Result<(), String> {
+    if matches!(s.network.as_str(), "hysteria" | "masque") {
+        return Err("Use a Hysteria 2 link or MASQUE Xray JSON for these transports.".into());
+    }
     let get = |keys: &[&str]| keys.iter().find_map(|&k| q.get(k).filter(|v| !v.is_empty())).cloned().unwrap_or_default();
     let mut options = json!({ "network": s.network, "security": s.security });
     let extra = get(&["extra", "xhttpExtra"]);

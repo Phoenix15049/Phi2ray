@@ -1,5 +1,5 @@
-//! Runs the cores as child processes: xray (the proxy itself) and, in VPN mode,
-//! sing-box (only for the TUN adapter). Configs are passed on stdin,
+//! Runs Xray, the sing-box TUN adapter and the optional sing-box proxy bridge.
+//! Configs are passed on stdin,
 //! so credentials never touch the disk in plain text.
 
 use std::collections::VecDeque;
@@ -52,7 +52,7 @@ impl LogBuf {
         while self.lines.len() >= self.limit {
             self.lines.pop_front();
         }
-        self.lines.push_back(line);
+        self.lines.push_back(log_line(line));
         self.total += 1;
     }
 
@@ -93,12 +93,13 @@ enum Process {
 pub struct Core {
     xray: Option<Process>,
     tun: Option<Process>,
+    bridge: Option<Process>,
     logs: Logs,
 }
 
 impl Core {
     pub fn new(logs: Logs) -> Self {
-        Self { xray: None, tun: None, logs }
+        Self { xray: None, tun: None, bridge: None, logs }
     }
 
     /// `ports` are xray's local listening ports; the first is the one sing-box uses.
@@ -160,7 +161,7 @@ impl Core {
 
     #[cfg(not(windows))]
     pub fn uses_helper(&self) -> bool {
-        [&self.xray, &self.tun].into_iter().any(|process| matches!(process, Some(Process::Helped(_))))
+        [&self.xray, &self.tun, &self.bridge].into_iter().any(|process| matches!(process, Some(Process::Helped(_))))
     }
 
     /// The helper checks the config and starts sing-box. An adapter left by an earlier run can
@@ -211,7 +212,7 @@ impl Core {
 
     /// Stops the TUN first, so traffic is never routed to a dead proxy.
     pub fn stop(&mut self) {
-        for process in [self.tun.take(), self.xray.take()].into_iter().flatten() {
+        for process in [self.tun.take(), self.xray.take(), self.bridge.take()].into_iter().flatten() {
             stop(process);
         }
     }
@@ -233,6 +234,51 @@ impl Core {
     /// None when no VPN adapter was started (proxy modes).
     pub fn tun_alive(&mut self) -> Option<bool> {
         alive(&mut self.tun)
+    }
+
+    pub fn start_bridge(&mut self, exe: &Path, work_dir: &Path, config: &Value, port: u16) -> Result<(), String> {
+        if let Some(old) = self.bridge.take() { stop(old); }
+        crate::helper_protocol::check_bridge(config, port)?;
+        #[cfg(not(windows))]
+        if crate::helper::running() {
+            self.bridge = Some(Process::Helped(crate::helper_protocol::Core::Bridge));
+            return crate::helper::start_bridge(config.to_string(), port);
+        }
+
+        verify(exe)?;
+        std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.args(["run", "-c", "stdin", "--disable-color", "-D"]).arg(work_dir);
+        let mut child = self.launch("sing-box bridge", cmd, &config.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break format!("The sing-box bridge exited ({status}). See logs for details.");
+            }
+            match port_state(child.id(), &[port]) {
+                PortState::Ready => {
+                    self.bridge = Some(Process::Local(child));
+                    return Ok(());
+                }
+                PortState::Taken(port) => break format!("{PORT_TAKEN} {port} is being used by another program."),
+                PortState::Unverified => break "Cannot verify the sing-box bridge listener.".into(),
+                PortState::Waiting if Instant::now() >= deadline => break "The sing-box bridge did not start in time.".into(),
+                PortState::Waiting => thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        kill(child);
+        Err(error)
+    }
+
+    pub fn bridge_ready(&mut self, port: Option<u16>) -> bool {
+        let Some(port) = port else { return true };
+        if alive(&mut self.bridge) != Some(true) { return false; }
+        match &self.bridge {
+            Some(Process::Local(child)) => matches!(port_state(child.id(), &[port]), PortState::Ready),
+            #[cfg(not(windows))]
+            Some(Process::Helped(_)) => crate::helper::verify_bridge_listener(port),
+            None => false,
+        }
     }
 
     fn launch(&self, tag: &'static str, mut cmd: Command, config: &str) -> Result<Child, String> {
@@ -341,13 +387,28 @@ fn wait_for_adapter(child: &mut Child) -> Result<(), Option<std::process::ExitSt
     }
 }
 
-/// Adds a line to the shared log, keeping only the newest ones.
-pub fn push_log(logs: &Logs, mut line: String) {
-    if line.len() > MAX_LINE_LEN {
-        let cut = (0..=MAX_LINE_LEN).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
-        line.truncate(cut);
-        line.push('…');
+/// Keep each event on one line without changing normal right-to-left text.
+fn log_line(line: String) -> String {
+    let control = |ch: char| ch.is_control() || matches!(ch,
+        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}');
+    if line.len() <= MAX_LINE_LEN && !line.chars().any(control) {
+        return line;
     }
+    let mut safe = String::with_capacity(line.len().min(MAX_LINE_LEN));
+    for ch in line.chars() {
+        let previous = safe.len();
+        if control(ch) { safe.extend(ch.escape_default()); } else { safe.push(ch); }
+        if safe.len() > MAX_LINE_LEN {
+            safe.truncate(previous);
+            safe.push('…');
+            break;
+        }
+    }
+    safe
+}
+
+/// Adds a line to the shared log, keeping only the newest ones.
+pub fn push_log(logs: &Logs, line: String) {
     logs.lock().unwrap().push(line);
 }
 
@@ -452,5 +513,17 @@ mod tests {
         assert_eq!(logs.all(), ["line 4", "line 5"]);
         // The numbering still counts every line.
         assert_eq!(logs.since(Some(5), usize::MAX), (vec!["line 5".to_string()], 6));
+    }
+
+    #[test]
+    fn log_escapes_controls_and_keeps_normal_persian() {
+        let mut logs = LogBuf::default();
+        logs.push("آزمون\u{200c}ها\r\n\u{1b}\u{202e}".into());
+        assert_eq!(logs.all(), [r"آزمون‌ها\r\n\u{1b}\u{202e}"]);
+        logs.push("\u{202e}".repeat(super::MAX_LINE_LEN));
+        let output = logs.all().pop().unwrap();
+        assert!(output.ends_with('…'));
+        assert!(output.len() <= super::MAX_LINE_LEN + '…'.len_utf8());
+        assert!(!output.contains('\u{202e}'));
     }
 }

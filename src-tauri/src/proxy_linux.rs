@@ -3,6 +3,8 @@
 //! so both are set where they exist. The app runs as the user, as these settings expect.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -94,27 +96,38 @@ fn kde_notify() {
         .status();
 }
 
-fn read_marker(marker: &Path) -> Option<Saved> {
-    serde_json::from_slice(&fs::read(marker).ok()?).ok()
+fn read_marker(marker: &Path) -> Result<Option<Saved>, String> {
+    super::read_marker(marker, |saved: &Saved| {
+        saved.ours != 0
+            && (saved.gnome.is_empty() || saved.gnome.len() == GNOME_KEYS.len())
+            && (saved.kde.is_empty() || saved.kde.len() == KDE_KEYS.len())
+            && !(saved.gnome.is_empty() && saved.kde.is_empty())
+    })
 }
 
 fn write_marker(marker: &Path, saved: &Saved) -> Result<(), String> {
     crate::platform::check_write_target(marker)?;
-    // Written to a temporary file and renamed, so a crash can't leave half a backup.
-    let tmp = marker.with_extension("tmp");
-    crate::platform::check_write_target(&tmp)?;
-    fs::write(&tmp, serde_json::to_vec(saved).unwrap()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, marker).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(saved).map_err(|e| e.to_string())?;
+    // Set permissions at creation and replace atomically so partial backups are never used.
+    let tmp = marker.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&tmp).map_err(|e| e.to_string())?;
+    let result = file.write_all(&bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, marker));
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result.map_err(|e| e.to_string())
 }
 
 pub fn enable(port: u16, marker: &Path) -> Result<(), String> {
+    let saved = read_marker(marker)?;
     let gnome = has_gnome();
     let kde = kde_tool("read").zip(kde_tool("write"));
     if !gnome && kde.is_none() {
         return Err("This desktop has no system proxy setting Phi2ray can change. Use VPN or Proxy only mode.".into());
     }
     // A backup left by a crash still holds the user's own settings: keep it.
-    let mut saved = read_marker(marker).unwrap_or_else(|| Saved {
+    let mut saved = saved.unwrap_or_else(|| Saved {
         gnome: if gnome {
             GNOME_KEYS.iter().map(|(schema, key)| gsettings(&["get", schema, key]).unwrap_or_default()).collect()
         } else {
@@ -179,16 +192,7 @@ fn restore_gnome(saved: &Saved, mut setting: impl FnMut(&[&str]) -> Option<Strin
 }
 
 pub fn restore(marker: &Path) -> Result<(), String> {
-    let Ok(bytes) = fs::read(marker) else { return Ok(()) };
-    let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
-        // The backup is unreadable, so the earlier settings are unknown. Undo only what is
-        // certainly ours (a proxy on this computer) and leave everything else alone.
-        if gsettings(&["get", "org.gnome.system.proxy.http", "host"]).as_deref() == Some("'127.0.0.1'") {
-            let _ = gsettings(&["set", GNOME, "mode", "none"]);
-        }
-        let _ = fs::remove_file(marker);
-        return Err("The saved proxy settings were damaged, so only Phi2ray's own proxy was turned off. Check your proxy settings.".into());
-    };
+    let Some(saved) = read_marker(marker)? else { return Ok(()) };
 
     let mut changed = false;
     if saved.gnome.len() == GNOME_KEYS.len() {
@@ -276,5 +280,19 @@ mod tests {
         assert!(!restore_gnome(&saved, |args| current.call(args)).unwrap());
         assert!(current.writes.is_empty());
         assert!(restore_gnome(&saved, |_| None).is_err());
+    }
+
+    #[test]
+    fn marker_is_private_even_when_replacing_a_legacy_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let marker = std::env::temp_dir().join(format!("phi2ray-proxy-perms-{}.json", rand::random::<u64>()));
+        fs::write(&marker, []).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        let (saved, _) = sample();
+        write_marker(&marker, &saved).unwrap();
+        assert_eq!(fs::metadata(&marker).unwrap().permissions().mode() & 0o077, 0);
+        assert!(read_marker(&marker).unwrap().is_some());
+        fs::remove_file(marker).unwrap();
     }
 }

@@ -170,6 +170,15 @@ pub fn build_test(p: &Profile, http_port: u16) -> Value {
 }
 
 pub fn for_export(p: &Profile) -> Value {
+    if p.protocol == Protocol::Openvpn {
+        return json!({ "format": "openvpn", "remarks": p.name,
+            "config": p.outbound_settings.as_ref().and_then(|value| value["config"].as_str()) });
+    }
+    if p.protocol == Protocol::Singbox {
+        let mut profile = p.outbound_settings.clone().unwrap_or_else(|| json!({}));
+        if profile.is_object() { profile["remarks"] = json!(p.name); }
+        return profile;
+    }
     json!({ "remarks": p.name, "outbounds": [outbound(p, false)] })
 }
 
@@ -199,7 +208,11 @@ fn outbound(p: &Profile, ipv4_only: bool) -> Value {
         ),
         Protocol::Http => ("http", json!({})),
         Protocol::Socks => ("socks", json!({})),
+        Protocol::Hysteria => ("hysteria", json!({ "version": 2, "address": p.address, "port": p.port })),
+        Protocol::Masque => ("masque", json!({ "address": p.address, "port": p.port })),
         Protocol::Wireguard => return crate::parser::wireguard::outbound(p, ipv4_only),
+        // The connection replaces this with its authenticated loopback bridge.
+        Protocol::Openvpn | Protocol::Singbox => return json!({ "tag": "proxy", "protocol": "blackhole" }),
     };
     let settings = if let Some(settings) = &p.outbound_settings {
         let mut settings = settings.clone();

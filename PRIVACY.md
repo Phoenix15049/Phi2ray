@@ -14,7 +14,8 @@ Phi2ray only contacts other systems for the things below.
   during a connection change reports that the connection is busy. Use HTTPS to protect
   subscription links.
 - **Your DNS server** (Settings → DNS), for lookups in VPN mode. It's reached through your
-  connection. The default is Cloudflare.
+  connection. The default is Cloudflare. The sing-box bridge uses Cloudflare DNS-over-HTTPS
+  through the selected proxy path when the bridge needs to resolve a destination.
 - **Your test URL** (Settings → Diagnostics), to check that traffic gets through. It's requested
   through your server after connecting, every 15 seconds while connected, and during *Test*.
   The default is Google's `generate_204`.
@@ -22,10 +23,16 @@ Phi2ray only contacts other systems for the things below.
 ## Systems Phi2ray chooses
 
 - **Encrypted DNS: Cloudflare (`1.1.1.1`), Google (`8.8.8.8`) and Quad9 (`9.9.9.9`).** When you
-  connect in VPN mode or with the kill switch on, and your server is a domain name, they're asked
-  for that name, so your network's DNS doesn't see it. If they don't answer and no address was
+  connect in VPN mode, with the kill switch on or using a sing-box bridge, and your server is a domain name, they're asked
+  for that name, so your network's DNS doesn't see it. In ordinary mode, if they don't answer and no address was
   confirmed in the last 7 days, your system's DNS is asked instead. Using a server's IP address
   in its link avoids these lookups entirely.
+- **Absolute startup DNS.** Direct encrypted lookups also try Cloudflare's `1.0.0.1` and Google's
+  `8.8.4.4` with their TLS hostnames. The public address confirmed through a successful HTTPS
+  probe for the same authenticated profile can be reused for 24 hours from the encrypted store.
+  If encrypted DNS is unavailable, Absolute can also check a recent public address learned in
+  ordinary mode or read the Windows DNS cache locally. It sends no ordinary DNS query for the
+  address and verifies the new tunnel before opening user traffic.
 - **Cloudflare (`1.1.1.1/cdn-cgi/trace`).** Asked through your connection after connecting, to
   show your exit IP and country.
 - **Connection info: ipapi.co, IPQuery, FreeIPAPI, Cloudflare and proxycheck.io.** Requests run

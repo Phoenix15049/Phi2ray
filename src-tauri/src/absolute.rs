@@ -39,6 +39,9 @@ pub fn effective(s: &Settings) -> Settings {
 }
 
 pub fn validate_profile(p: &crate::parser::Profile) -> Result<(),String> {
+    if p.uses_bridge() {
+        return Err("This sing-box profile is available in ordinary VPN and proxy modes. Choose an Xray profile for Absolute.".into());
+    }
     if !matches!(p.stream.security.as_str(), "" | "none" | "tls" | "reality") || p.insecure().is_some() {
         return Err("Absolute requires an encrypted connection with verified security. Choose TLS/REALITY or a supported encrypted protocol.".into());
     }
@@ -272,7 +275,7 @@ fn destination(v: &serde_json::Value, manual: &str) -> Result<Destination, Strin
         .filter(|ip| crate::netinfo::is_public(*ip))
         .ok_or("The exit lookup did not return a public IP.")?;
     let timezone = if manual.is_empty() {
-        v["timezone"].as_str().ok_or("The exit lookup did not return a timezone. Set an IANA timezone manually.")?
+        v["timezone"].as_str().ok_or("The exit lookup did not return a timezone.")?
     } else {
         manual
     };
@@ -315,12 +318,17 @@ async fn lookup(proxy: &LocalProxy, manual: &str) -> Result<Destination, String>
     if !manual.is_empty() {
         return destination(&serde_json::json!({"ip":ip.to_string()}), manual);
     }
-    let bytes = body(&client, &format!("https://ipapi.co/{ip}/json/")).await?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid timezone response")?;
-    if value["ip"].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) != Some(ip) {
-        return Err("Timezone lookup IP does not match the protected exit".into());
-    }
-    destination(&value, manual)
+    let automatic: Result<Destination, String> = async {
+        let bytes = body(&client, &format!("https://ipapi.co/{ip}/json/")).await?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid timezone response")?;
+        if value["ip"].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) != Some(ip) {
+            return Err("Timezone lookup IP does not match the protected exit".into());
+        }
+        destination(&value, "")
+    }.await;
+    automatic.map_err(|err| format!(
+        "Could not detect the exit timezone. Choose it manually in Settings → Protection → Absolute, then reconnect. ({err})"
+    ))
 }
 
 pub fn prepare(state: &AppState, proxy: &LocalProxy, settings: &Settings) -> Result<(), String> {

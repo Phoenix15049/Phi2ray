@@ -15,9 +15,10 @@ From Xray-core (https://github.com/XTLS/Xray-core/releases, `Xray-windows-64.zip
 - `geoip.dat`, `geosite.dat` (needed for the "Iranian sites direct" rule)
 
 From sing-box (https://github.com/SagerNet/sing-box/releases, `sing-box-<version>-windows-amd64.zip`),
-needed only for VPN mode:
+used for the VPN adapter and supported sing-box profiles:
 
 - `sing-box.exe`
+- `libcronet.dll` for NaïveProxy
 
 `SHA256SUMS` pins the exact files a release embeds; `npm run build:exe` fails if any file here
 doesn't match it. When you update a core, check the new files against the `.dgst` digests on

@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
-use crate::parser::{wireguard, Profile, Protocol};
+use crate::parser::{wireguard, Profile, Protocol, VerifiedEntry};
 use crate::probe::{self, ExitInfo, LocalProxy};
 use crate::store::{Mode, Settings};
 use crate::xray::{SING_BOX_EXE, XRAY_EXE};
@@ -38,6 +38,10 @@ const RESOLVED_MAX_AGE_SECS: u64 = 30 * 86_400;
 /// When encrypted DNS fails, an address confirmed this recently is used before asking the
 /// network's DNS, which would see the server's name.
 const RESOLVED_RECENT_SECS: u64 = 7 * 86_400;
+const CONFIRMED_SERVER_MAX_AGE: Duration = Duration::from_secs(120);
+const PREPARED_SERVER_MAX_AGE: Duration = Duration::from_secs(15);
+const SAVED_ENTRY_MAX_AGE_SECS: u64 = 24 * 3600;
+const SAVED_ENTRY_REFRESH_SECS: u64 = 1800;
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,10 +125,14 @@ impl TrafficMeter {
 pub struct Link {
     pub session: Session,
     profile: Profile,
+    /// Fingerprint before pinning any endpoint, so a refreshed profile cannot reuse its old IP.
+    profile_key: String,
     settings: Settings,
     test_url: String,
     metrics_port: u16,
+    metrics_client: Option<reqwest::Client>,
     local_ports: Vec<u16>,
+    bridge_port: Option<u16>,
     /// xray's probe inbound, which always goes to the server.
     probe_proxy: LocalProxy,
     /// The server as configured, and the IP xray dials when it was looked up beforehand.
@@ -133,14 +141,181 @@ pub struct Link {
     server_ip: Option<IpAddr>,
 }
 
+pub(crate) struct ConfirmedServer {
+    profile_key: String,
+    ip: IpAddr,
+    checked: Instant,
+}
+
+impl ConfirmedServer {
+    fn address_for(&self, profile_key: &str, now: Instant) -> Option<IpAddr> {
+        self.address_for_age(profile_key, now, CONFIRMED_SERVER_MAX_AGE)
+    }
+
+    fn address_for_age(&self, profile_key: &str, now: Instant, max_age: Duration) -> Option<IpAddr> {
+        (self.profile_key == profile_key
+            && now.saturating_duration_since(self.checked) <= max_age
+            && crate::netinfo::is_public(self.ip))
+            .then_some(self.ip)
+    }
+}
+
+/// The settings transition will stop the old tunnel. Save only the selected profile's
+/// encrypted DNS result from that tunnel for the immediate reconnect.
+pub(crate) fn prepare_absolute_entry(state: &AppState, settings: &Settings) {
+    let profile = {
+        let store = state.store.lock().unwrap();
+        settings.selected.as_ref()
+            .and_then(|id| store.profiles.iter().find(|p| &p.id == id))
+            .or_else(|| store.profiles.first())
+            .and_then(|p| p.validated().ok())
+    };
+    if let Some(profile) = profile.filter(|p| crate::absolute::validate_profile(p).is_ok()) {
+        prepare_entry_over_active_tunnel(state, &profile, &crate::subscription::fingerprint(&profile));
+    }
+}
+
+fn prepare_entry_over_active_tunnel(state: &AppState, profile: &Profile, profile_key: &str) {
+    if profile.library.absolute_entry_ip.is_some() || profile.address.parse::<IpAddr>().is_ok() {
+        return;
+    }
+    let Some(via) = internal_proxy(state) else { return };
+    if can_remember_server(profile) {
+        // A working session already knows its dial address. Keep it for the protected probe.
+        let live_ip = state.link.lock().unwrap().as_ref().filter(|link| {
+            link.profile_key == profile_key && link.probe_proxy.port == via.port
+                && link.session.health.as_ref().is_some_and(|health| {
+                    health.ok && now_ms().checked_sub(health.checked_at)
+                        .is_some_and(|age| age <= CONFIRMED_SERVER_MAX_AGE.as_millis() as u64)
+                })
+                && !(link.settings.absolute_mode && link.profile.library.absolute_entry_ip.is_some())
+        }).and_then(|link| link.server_ip).filter(|ip| crate::netinfo::is_public(*ip));
+        if let Some(ip) = live_ip {
+            *state.prepared_absolute_server.lock().unwrap() = Some(ConfirmedServer {
+                profile_key: profile_key.to_owned(), ip, checked: Instant::now(),
+            });
+            log(state, "[absolute] Reusing the active connection's entry address for the protected check.");
+            return;
+        }
+    }
+    match tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(&profile.address, Some(&via), None, true)) {
+        Ok(ip) => {
+            *state.prepared_absolute_server.lock().unwrap() = Some(ConfirmedServer {
+                profile_key: profile_key.to_owned(), ip, checked: Instant::now(),
+            });
+            log(state, "[absolute] Resolved the selected server through the active tunnel before switching.");
+        }
+        Err(error) => log(state, format!("[absolute] Encrypted DNS through the active tunnel failed: {error}")),
+    }
+}
+
+fn can_remember_server(profile: &Profile) -> bool {
+    if crate::absolute::validate_profile(profile).is_err() {
+        return false;
+    }
+    // A separate download server means a successful probe alone may not prove the primary link.
+    if profile.stream.options.as_ref().is_some_and(|stream| {
+        let xhttp = &stream["xhttpSettings"];
+        xhttp.get("downloadSettings").is_some() || xhttp["extra"].get("downloadSettings").is_some()
+    }) {
+        return false;
+    }
+    matches!(profile.stream.security.as_str(), "tls" | "reality")
+        || profile.protocol == Protocol::Wireguard
+        || (profile.protocol == Protocol::Vless && profile.method.starts_with("mlkem768x25519plus."))
+}
+
+fn remember_server(state: &AppState, link: &Link, https_probe_passed: bool) -> Option<(String, VerifiedEntry)> {
+    let ip = link.server_ip.filter(|ip| crate::netinfo::is_public(*ip))?;
+    if !https_probe_passed || link.session.state != LinkState::Connected || !can_remember_server(&link.profile)
+        || (link.settings.absolute_mode && link.profile.library.absolute_entry_ip.is_some())
+    {
+        return None;
+    }
+    let profile_key = link.profile_key.clone();
+    *state.confirmed_server.lock().unwrap() = Some(ConfirmedServer {
+        profile_key: profile_key.clone(), ip, checked: Instant::now(),
+    });
+    Some((link.session.profile_id.clone(), VerifiedEntry { profile_key, ip, checked_at: now_ms() / 1000 }))
+}
+
+fn saved_entry_address(entry: &VerifiedEntry, profile_key: &str, now: u64, max_age: u64) -> Option<IpAddr> {
+    (entry.profile_key == profile_key).then_some(())?;
+    recent_public_entry(entry.ip, entry.checked_at, now, max_age)
+}
+
+fn recent_public_entry(ip: IpAddr, checked_at: u64, now: u64, max_age: u64) -> Option<IpAddr> {
+    (crate::netinfo::is_public(ip) && now.checked_sub(checked_at).is_some_and(|age| age <= max_age)).then_some(ip)
+}
+
+fn cached_absolute_entry(state: &AppState, profile: &Profile, profile_key: &str) -> Option<IpAddr> {
+    // DNS caches only supply a dial address. Use them only when the transport authenticates
+    // the server, and keep the user traffic gate closed until the new tunnel passes its probe.
+    if !can_remember_server(profile) { return None; }
+    let now = now_ms() / 1000;
+    let confirmed = state.confirmed_server.lock().unwrap().as_ref()
+        .and_then(|entry| entry.address_for(profile_key, Instant::now()));
+    let verified = confirmed.or_else(|| profile.library.verified_absolute_entry.as_ref()
+        .and_then(|entry| saved_entry_address(entry, profile_key, now, SAVED_ENTRY_MAX_AGE_SECS)));
+    if verified.is_some() {
+        log(state, "[absolute] Encrypted DNS unavailable; trying the verified address of this profile.");
+        return verified;
+    }
+    let cached = {
+        let store = state.store.lock().unwrap();
+        let address = &profile.address;
+        store.resolved.get(address).zip(store.resolved_at.get(address))
+            .and_then(|(&ip, &at)| recent_public_entry(ip, at, now, SAVED_ENTRY_MAX_AGE_SECS))
+    };
+    if cached.is_some() {
+        log(state, "[absolute] Encrypted DNS unavailable; checking an address learned in ordinary mode.");
+        return cached;
+    }
+    #[cfg(windows)]
+    if let Some(ip) = crate::dns::cached_public_address(&profile.address) {
+        log(state, "[absolute] Encrypted DNS unavailable; checking an address from the local Windows DNS cache.");
+        return Some(ip);
+    }
+    None
+}
+
+fn save_verified_entry(state: &AppState, remember: Option<(String, VerifiedEntry)>) {
+    if !cfg!(windows) { return; }
+    let Some((id, entry)) = remember else { return };
+    let Ok(_switching) = state.switching.try_lock() else { return };
+    let mut store = state.store.lock().unwrap();
+    let Some(index) = store.profiles.iter().position(|p| p.id == id) else { return };
+    let saved = &mut store.profiles[index].library.verified_absolute_entry;
+    if saved.as_ref().and_then(|old| saved_entry_address(old, &entry.profile_key, entry.checked_at, SAVED_ENTRY_REFRESH_SECS)) == Some(entry.ip) {
+        return;
+    }
+    let old = saved.replace(entry);
+    if store.save(&state.paths.store).is_err() {
+        store.profiles[index].library.verified_absolute_entry = old;
+        log(state, "[absolute] The verified server address could not be saved.");
+    }
+}
+
+pub(crate) fn parse_absolute_entry_ip(text: &str) -> Result<Option<IpAddr>, String> {
+    let text = text.trim();
+    if text.is_empty() { return Ok(None); }
+    text.parse().ok().filter(|ip| crate::netinfo::is_public(*ip)).map(Some)
+        .ok_or_else(|| "Enter a public IPv4 or IPv6 address from the provider.".into())
+}
+
+fn is_https_probe(url: &str) -> bool {
+    url::Url::parse(url.trim()).is_ok_and(|url| url.scheme() == "https")
+}
+
 /// Phi2ray's own way through the server, for subscription downloads and DNS tests.
 pub fn internal_proxy(state: &AppState) -> Option<LocalProxy> {
-    let (proxy, ports) = {
+    let (proxy, ports, bridge_port) = {
         let link = state.link.lock().unwrap();
         let link = link.as_ref().filter(|l| l.session.state == LinkState::Connected)?;
-        (link.probe_proxy.clone(), link.local_ports.clone())
+        (link.probe_proxy.clone(), link.local_ports.clone(), link.bridge_port)
     };
-    state.core.lock().unwrap().xray_ready(&ports).then_some(proxy)
+    let mut core = state.core.lock().unwrap();
+    (core.xray_ready(&ports) && core.bridge_ready(bridge_port)).then_some(proxy)
 }
 
 /// What the connection info lookup needs: a way through the server, and the server's IP.
@@ -169,6 +344,7 @@ pub fn connect(app: &AppHandle, state: &AppState, id: &str) -> Result<Session, S
     let _guard = state.switching.lock().unwrap();
     let result = connect_locked(app,state,id);
     if let Err(e) = &result {
+        log(state, format!("[app] Connect failed: {e}"));
         if state.store.lock().unwrap().settings.absolute_mode {
             crate::absolute::phase(state,"error",Some(e.clone()));
             state.blocked.store(firewall::is_active(),Ordering::SeqCst);
@@ -208,21 +384,47 @@ fn connect_locked(app: &AppHandle, state: &AppState, id: &str) -> Result<Session
             state.paths.core.display()
         ));
     }
+    if profile.uses_bridge() && !state.paths.sing_box().exists() {
+        return Err(format!("This profile needs {SING_BOX_EXE} in {}.", state.paths.core.display()));
+    }
     if settings.mode == Mode::Tun || settings.kill_switch {
         platform::elevate()?;
     }
-    if settings.absolute_mode {
+    let profile_key = crate::subscription::fingerprint(&profile);
+    let prepared_ip = if settings.absolute_mode {
+        prepare_entry_over_active_tunnel(state, &profile, &profile_key);
         absolute_barrier(state, &settings, false)?;
         teardown(state);
         state.blocked.store(true, Ordering::SeqCst);
-    }
+        state.prepared_absolute_server.lock().unwrap().take()
+            .and_then(|entry| entry.address_for_age(&profile_key, Instant::now(), PREPARED_SERVER_MAX_AGE))
+    } else { None };
 
-    // Look the server up while any previous connection is still up: in VPN mode and with the
-    // kill switch, the open network isn't usable once the new connection starts.
-    let pin = settings.mode == Mode::Tun || settings.kill_switch || profile.protocol == Protocol::Wireguard;
-    let server_ip = if pin { Some(resolve_server(state, &profile.address, profile.port)?) } else { None };
-    if pin { profile.pin_downloads(|address, port| resolve_server(state, address, port))?; }
+    // The Absolute barrier is already up. Direct lookups are limited to encrypted bootstrap.
+    let pin = settings.mode == Mode::Tun || settings.kill_switch || profile.protocol == Protocol::Wireguard || profile.uses_bridge();
+    let manual_ip = settings.absolute_mode.then_some(profile.library.absolute_entry_ip).flatten()
+        .filter(|ip| crate::netinfo::is_public(*ip) && profile.address.parse::<IpAddr>().is_err());
+    let server_ip = if let Some(ip) = manual_ip {
+        log(state, "[absolute] Using the configured entry IP for this profile.");
+        Some(ip)
+    } else if prepared_ip.is_some() {
+        prepared_ip
+    } else if pin {
+        let ip = resolve_profile_server(state, &profile);
+        Some(if settings.absolute_mode {
+            ip.or_else(|error| cached_absolute_entry(state, &profile, &profile_key).ok_or(error))?
+        } else { ip? })
+    } else { None };
     let original_address = profile.address.clone();
+    if pin {
+        profile.pin_downloads(|address, port| {
+            if let Some(ip) = server_ip.filter(|_| address.trim_end_matches('.').eq_ignore_ascii_case(original_address.trim_end_matches('.'))) {
+                Ok(ip)
+            } else {
+                resolve_server(state, address, port)
+            }
+        })?;
+    }
     let profile = match server_ip {
         Some(ip) => pin_address(&profile, ip),
         None => profile,
@@ -246,13 +448,13 @@ fn connect_locked(app: &AppHandle, state: &AppState, id: &str) -> Result<Session
     state.core.lock().unwrap().stop();
     *state.link.lock().unwrap() = None;
 
-    let mut result = start(state, &profile, &settings, &original_address, server_ip);
+    let mut result = start(state, &profile, &settings, &original_address, server_ip, &profile_key);
     if let Err(e) = &result {
         // Random ports: someone grabbed one in the moment before xray did. New ports, once.
         if e.starts_with(crate::xray::PORT_TAKEN) && !settings.fixed_ports {
             log(state, format!("[app] {e} Retrying with new ports."));
             state.core.lock().unwrap().stop();
-            result = start(state, &profile, &settings, &original_address, server_ip);
+            result = start(state, &profile, &settings, &original_address, server_ip, &profile_key);
         }
     }
     match result {
@@ -267,7 +469,6 @@ fn connect_locked(app: &AppHandle, state: &AppState, id: &str) -> Result<Session
         Err(e) => {
             state.core.lock().unwrap().stop();
             restore_proxy(state);
-            log(state, format!("[app] Connect failed: {e}"));
             if settings.absolute_mode || (settings.kill_switch && was_protected) {
                 // The previous connection is already gone: keep blocking until the user
                 // reconnects or chooses to unblock.
@@ -293,6 +494,7 @@ fn start(
     settings: &Settings,
     original_address: &str,
     server_ip: Option<IpAddr>,
+    profile_key: &str,
 ) -> Result<Link, String> {
     let (socks_port, http_port) = if settings.fixed_ports {
         ensure_free(settings.socks_port)?;
@@ -333,7 +535,19 @@ fn start(
         geoip: state.paths.core.join("geoip.dat").exists(),
         geosite: state.paths.core.join("geosite.dat").exists(),
     };
-    let xray_cfg = config::build(profile, &inbounds, settings, &assets);
+    let mut xray_cfg = config::build(profile, &inbounds, settings, &assets);
+    let bridge = if profile.uses_bridge() {
+        let server = server_ip.ok_or("Missing resolved sing-box server.")?;
+        let reserved = [socks_port, http_port, metrics_port, probe_port];
+        let port = (0..8).find_map(|_| random_port().ok().filter(|port| !reserved.contains(port)))
+            .ok_or("Could not choose a private sing-box bridge port.")?;
+        let credentials = LocalProxy { port, user: random_string(24), pass: random_string(24) };
+        let config = crate::bridge::config(profile, server, &credentials, settings.mode == Mode::Tun && !settings.ipv6)?;
+        xray_cfg["outbounds"][0] = crate::bridge::xray_outbound(&credentials);
+        Some((config, port))
+    } else {
+        None
+    };
     let tun_cfg = match (settings.mode, server_ip) {
         (Mode::Tun, Some(server_ip)) => Some(tun::build(&tun::TunInput {
             socks_port,
@@ -355,14 +569,20 @@ fn start(
         local_ports.push(http_port);
     }
     let proxy = LocalProxy { port: probe_port, user: probe_user, pass: probe_pass };
-    start_parts(state, settings, &xray_cfg, tun_cfg.as_ref(), &local_ports, &proxy, server_ip)?;
+    let metrics_client = probe::client(Some(&LocalProxy {
+        port: metrics_port, user: proxy.user.clone(), pass: proxy.pass.clone(),
+    })).ok();
+    start_parts(state, settings, &xray_cfg, tun_cfg.as_ref(), &local_ports, &proxy, server_ip, bridge.as_ref())?;
     Ok(Link {
         session,
         profile: profile.clone(),
+        profile_key: profile_key.to_owned(),
         settings: settings.clone(),
         test_url: settings.test_url.clone(),
         metrics_port,
+        metrics_client,
         local_ports,
+        bridge_port: bridge.map(|(_, port)| port),
         probe_proxy: proxy,
         server_address: original_address.to_string(),
         server_port: profile.port,
@@ -387,7 +607,7 @@ fn absolute_steps(mut step: impl FnMut(AbsoluteStep) -> Result<(),String>) -> Re
     Ok(())
 }
 
-fn start_parts(state: &AppState, settings: &Settings, xray_cfg: &Value, tun_cfg: Option<&Value>, local_ports: &[u16], proxy: &LocalProxy, server_ip: Option<IpAddr>) -> Result<(), String> {
+fn start_parts(state: &AppState, settings: &Settings, xray_cfg: &Value, tun_cfg: Option<&Value>, local_ports: &[u16], proxy: &LocalProxy, server_ip: Option<IpAddr>, bridge: Option<&(Value, u16)>) -> Result<(), String> {
     let verify_routes = || {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -424,8 +644,15 @@ fn start_parts(state: &AppState, settings: &Settings, xray_cfg: &Value, tun_cfg:
         });
     }
     let mut core = state.core.lock().unwrap();
+    if let Some((config, port)) = bridge {
+        core.start_bridge(&state.paths.sing_box(), &state.paths.work, config, *port)?;
+    }
     core.start_xray(&state.paths.xray(), &state.paths.core, xray_cfg, local_ports)?;
-    check_startup(settings, proxy)?;
+    if bridge.is_some() && settings.connect_timeout.is_none() {
+        tauri::async_runtime::block_on(probe::wait_for_server(&settings.test_url, proxy, Duration::from_secs(20)))?;
+    } else {
+        check_startup(settings, proxy)?;
+    }
     match (tun_cfg, settings.mode) {
         (Some(cfg), _) => core.start_tun(&state.paths.sing_box(), &state.paths.work, cfg)?,
         (None, Mode::System) => {
@@ -567,13 +794,16 @@ pub fn check_now(state: &AppState) -> Result<Health, String> {
     let ms = probe::check(&url, &via);
     let health = Health { ok: ms.is_some(), ms, checked_at: now_ms() };
     let exit = ms.and_then(|_| probe::exit_info(&via));
-    if let Some(link) = state.link.lock().unwrap().as_mut()
+    let remembered = if let Some(link) = state.link.lock().unwrap().as_mut()
         .filter(|link| link.session.started_at == started_at && link.probe_proxy.port == via.port) {
         link.session.health = Some(health.clone());
+        let remembered = remember_server(state, link, exit.is_some() || (health.ok && is_https_probe(&url)));
         if exit.is_some() {
             link.session.exit = exit;
         }
-    }
+        remembered
+    } else { None };
+    save_verified_entry(state, remembered);
     Ok(health)
 }
 
@@ -622,18 +852,18 @@ fn supervise(app: AppHandle, generation: u64) {
         }
 
         // 1. Are both cores still running and do local listeners still belong to Xray?
-        let Some((ports, mode)) = state.link.lock().unwrap().as_ref()
-            .map(|link| (link.local_ports.clone(), link.session.mode)) else { return; };
-        let (xray_ok, tun_ok) = {
+        let Some((ports, mode, bridge_port)) = state.link.lock().unwrap().as_ref()
+            .map(|link| (link.local_ports.clone(), link.session.mode, link.bridge_port)) else { return; };
+        let (xray_ok, tun_ok, bridge_ok) = {
             let mut core = state.core.lock().unwrap();
-            (core.xray_ready(&ports), mode != Mode::Tun || core.tun_alive() == Some(true))
+            (core.xray_ready(&ports), mode != Mode::Tun || core.tun_alive() == Some(true), core.bridge_ready(bridge_port))
         };
-        if !xray_ok || !tun_ok {
+        if !xray_ok || !tun_ok || !bridge_ok {
             let Ok(_guard) = state.switching.try_lock() else { continue };
             if !current() {
                 return;
             }
-            let part = if xray_ok { "VPN adapter" } else { "Xray" };
+            let part = if !bridge_ok { "sing-box bridge" } else if !xray_ok { "Xray" } else { "VPN adapter" };
             log(&state, format!("[app] {part} stopped unexpectedly"));
             if !auto_reconnect(&state) {
                 give_up(&state);
@@ -658,10 +888,9 @@ fn supervise(app: AppHandle, generation: u64) {
         }
 
         // 2. Traffic counters (a quick localhost request, so done every second).
-        let Some(metrics) = state.link.lock().unwrap().as_ref().map(|link| LocalProxy {
-            port: link.metrics_port, user: link.probe_proxy.user.clone(), pass: link.probe_proxy.pass.clone(),
-        }) else { return };
-        match probe::xray_traffic(&metrics) {
+        let Some((metrics_port, client)) = state.link.lock().unwrap().as_ref()
+            .map(|link| (link.metrics_port, link.metrics_client.clone())) else { return };
+        match client.as_ref().and_then(probe::xray_traffic) {
             Some(raw) => {
                 let traffic = meter.sample(raw, Instant::now());
                 if let Some(link) = state.link.lock().unwrap().as_mut() {
@@ -670,7 +899,7 @@ fn supervise(app: AppHandle, generation: u64) {
             }
             None if !traffic_warned => {
                 traffic_warned = true;
-                log(&state, format!("[app] Traffic counters unavailable on 127.0.0.1:{}", metrics.port));
+                log(&state, format!("[app] Traffic counters unavailable on 127.0.0.1:{metrics_port}"));
             }
             None => {}
         }
@@ -707,18 +936,21 @@ fn supervise(app: AppHandle, generation: u64) {
         }
 
         let healthy = ms.is_some();
-        {
+        let remembered = {
             let mut link = state.link.lock().unwrap();
-            let Some(link) = link.as_mut() else { return };
+            let Some(link) = link.as_mut().filter(|link| current() && link.probe_proxy.port == via.port) else { return };
             link.session.health = Some(Health { ok: healthy, ms, checked_at: now_ms() });
             if healthy {
                 link.session.state = LinkState::Connected;
+                let remembered = remember_server(&state, link, exit.is_some() || is_https_probe(&url));
                 if exit.is_some() {
                     link.session.exit = exit;
                     need_exit_info = false;
                 }
-            }
-        }
+                remembered
+            } else { None }
+        };
+        save_verified_entry(&state, remembered);
 
         if healthy {
             if fruitless_restarts > 0 {
@@ -758,10 +990,11 @@ fn supervise(app: AppHandle, generation: u64) {
 
 /// Withdraw dependent routes before replacing Xray and rotate private endpoints on recovery.
 fn restart(state: &AppState) -> Result<(), String> {
-    let (profile, mut settings, address, ip, reconnects) = {
+    let (profile, mut settings, address, ip, reconnects, profile_key) = {
         let link = state.link.lock().unwrap();
         let link = link.as_ref().ok_or("Not connected.")?;
-        (link.profile.clone(), link.settings.clone(), link.server_address.clone(), link.server_ip, link.session.reconnects)
+        (link.profile.clone(), link.settings.clone(), link.server_address.clone(), link.server_ip,
+            link.session.reconnects, link.profile_key.clone())
     };
     {
         let store = state.store.lock().unwrap();
@@ -781,7 +1014,7 @@ fn restart(state: &AppState) -> Result<(), String> {
         barrier?;
         if settings.mode == Mode::Tun || settings.kill_switch { platform::elevate()?; }
         if !cfg!(windows) && settings.kill_switch { firewall::enable(&firewall_rules(state, &settings))?; }
-        start(state, &profile, &settings, &address, ip)
+        start(state, &profile, &settings, &address, ip, &profile_key)
     })();
     match result {
         Ok(mut link) => {
@@ -845,18 +1078,45 @@ pub(crate) fn absolute_barrier(state: &AppState, settings: &Settings, ready: boo
 /// Resolves the server, falling back to the last known address when DNS isn't reachable
 /// (for example while the kill switch is blocking the open network).
 pub(crate) fn resolve_server(state: &AppState, address: &str, port: u16) -> Result<IpAddr, String> {
+    resolve_server_with_family(state, address, port, None)
+}
+
+pub(crate) fn resolve_profile_server(state: &AppState, profile: &Profile) -> Result<IpAddr, String> {
+    let ipv4 = if profile.protocol == Protocol::Openvpn {
+        match profile.stream.network.as_str() {
+            "udp4" | "tcp4" => Some(true),
+            "udp6" | "tcp6" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    resolve_server_with_family(state, &profile.address, profile.port, ipv4)
+}
+
+fn resolve_server_with_family(state: &AppState, address: &str, port: u16, ipv4: Option<bool>) -> Result<IpAddr, String> {
+    let correct_family = |ip: IpAddr| ipv4.is_none_or(|v4| ip.is_ipv4() == v4);
     if let Ok(ip) = address.parse::<IpAddr>() {
-        return Ok(ip);
+        return correct_family(ip).then_some(ip).ok_or_else(|| "The OpenVPN server address conflicts with its IP family.".into());
     }
     // A filtered domain can come back as a private or reserved address (Iranian DNS answers
     // 10.10.34.36, for example). That's never the real server, so it's neither used nor kept.
-    let public = |ips: Vec<IpAddr>| -> Vec<IpAddr> { ips.into_iter().filter(|ip| crate::netinfo::is_public(*ip)).collect() };
+    let usable = |ip: IpAddr| correct_family(ip) && crate::netinfo::is_public(ip);
+    let public = |ips: Vec<IpAddr>| -> Vec<IpAddr> { ips.into_iter().filter(|ip| usable(*ip)).collect() };
     // Encrypted DNS first (through the current connection when there is one), so the network's
     // own DNS neither sees the server's name nor gets to answer it.
-    let doh = tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(address, internal_proxy(state).as_ref()));
     let strict = state.store.lock().unwrap().settings.absolute_mode;
-    let mut answered = !doh.is_empty();
-    let mut found = public(doh);
+    let via = internal_proxy(state);
+    let doh = tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(address, via.as_ref(), ipv4, strict));
+    if strict {
+        return doh.map_err(|details| {
+            log(state, format!("[absolute] Encrypted DNS for {address}: {details}"));
+            format!("Cannot resolve server {address} in Absolute mode. Encrypted DNS is unavailable or gave no usable address. See Logs for details.")
+        });
+    }
+    let doh = doh.ok();
+    let mut answered = doh.is_some();
+    let mut found: Vec<_> = doh.into_iter().collect();
     let now = now_ms() / 1000;
     if found.is_empty() {
         // Then a recently resolved DNS address, still without telling the network
@@ -867,13 +1127,13 @@ pub(crate) fn resolve_server(state: &AppState, address: &str, port: u16) -> Resu
                 .resolved
                 .get(address)
                 .copied()
-                .filter(|ip| !strict && crate::netinfo::is_public(*ip) && store.resolved_at.get(address).is_some_and(|&t| now.saturating_sub(t) <= RESOLVED_RECENT_SECS))
+                .filter(|ip| usable(*ip) && store.resolved_at.get(address).is_some_and(|&t| now.saturating_sub(t) <= RESOLVED_RECENT_SECS))
         };
         if let Some(ip) = recent {
             log(state, "[app] Encrypted DNS didn't answer; using the server's recently resolved address (not yet authenticated)");
             return Ok(ip);
         }
-        let system: Vec<IpAddr> = if strict { vec![] } else { (address, port).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect()).unwrap_or_default() };
+        let system: Vec<IpAddr> = (address, port).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect()).unwrap_or_default();
         answered |= !system.is_empty();
         found = public(system);
     }
@@ -893,9 +1153,11 @@ pub(crate) fn resolve_server(state: &AppState, address: &str, port: u16) -> Resu
             .resolved
             .get(address)
             .copied()
-            .filter(|ip| !strict && crate::netinfo::is_public(*ip) && store.resolved_at.get(address).is_some_and(|&t| now.saturating_sub(t) <= RESOLVED_MAX_AGE_SECS))
+            .filter(|ip| usable(*ip) && store.resolved_at.get(address).is_some_and(|&t| now.saturating_sub(t) <= RESOLVED_MAX_AGE_SECS))
             .ok_or_else(|| {
-                if answered {
+                if ipv4.is_some() {
+                    format!("Cannot resolve a usable {} address for {address}.", if ipv4 == Some(true) { "IPv4" } else { "IPv6" })
+                } else if answered {
                     format!("DNS gave a fake address for {address} (it's probably filtered). Try another DNS or connect once on a network where it works.")
                 } else {
                     format!("Cannot resolve server {address}")
@@ -1003,6 +1265,58 @@ mod tests {
         assert!(cfg["inbounds"].as_array().unwrap().iter().all(|i| i["listen"]=="127.0.0.1"));
     }
     use crate::parser::parse_link;
+
+    #[test]
+    fn absolute_only_reuses_a_recent_verified_address_for_the_exact_profile() {
+        let profile = parse_link("vless://example@origin.example:443?type=xhttp&security=none&host=front.example&encryption=mlkem768x25519plus.native.0rtt.example").unwrap();
+        assert!(can_remember_server(&profile));
+        let pinned = pin_address(&profile, "1.1.1.1".parse().unwrap());
+        assert_eq!(pinned.stream.host, "front.example");
+        let profile_key = crate::subscription::fingerprint(&profile);
+        let now = Instant::now();
+        let mut confirmed = ConfirmedServer { profile_key: profile_key.clone(), ip: "1.1.1.1".parse().unwrap(), checked: now };
+        assert_eq!(confirmed.address_for(&profile_key, now), Some(confirmed.ip));
+        let mut changed = profile.clone();
+        changed.port += 1;
+        assert!(confirmed.address_for(&crate::subscription::fingerprint(&changed), now).is_none());
+        changed = profile.clone();
+        changed.secret.push_str("-changed");
+        assert!(confirmed.address_for(&crate::subscription::fingerprint(&changed), now).is_none());
+        assert!(confirmed.address_for(&profile_key, now + CONFIRMED_SERVER_MAX_AGE + Duration::from_secs(1)).is_none());
+        assert!(confirmed.address_for_age(&profile_key, now + PREPARED_SERVER_MAX_AGE + Duration::from_secs(1), PREPARED_SERVER_MAX_AGE).is_none());
+        confirmed.ip = "10.0.0.1".parse().unwrap();
+        assert!(confirmed.address_for(&profile_key, now).is_none());
+
+        let mut plain = profile.clone();
+        plain.method = "none".into();
+        assert!(!can_remember_server(&plain));
+        let mut tls = parse_link("trojan://example@origin.example:443?security=tls").unwrap();
+        assert!(can_remember_server(&tls));
+        tls.stream.allow_insecure = true;
+        assert!(!can_remember_server(&tls));
+        let mut separate = profile;
+        separate.stream.options = Some(serde_json::json!({"xhttpSettings": {"extra": {"downloadSettings": {"security":"tls"}}}}));
+        assert!(!can_remember_server(&separate));
+    }
+
+    #[test]
+    fn absolute_saved_entry_expires_and_manual_entry_requires_public_ip() {
+        let ip = "1.1.1.1".parse().unwrap();
+        let entry = VerifiedEntry { profile_key: "original".into(), ip, checked_at: 1000 };
+        assert_eq!(saved_entry_address(&entry, "original", 1001, SAVED_ENTRY_MAX_AGE_SECS), Some(ip));
+        assert!(saved_entry_address(&entry, "changed", 1001, SAVED_ENTRY_MAX_AGE_SECS).is_none());
+        assert!(saved_entry_address(&entry, "original", 999, SAVED_ENTRY_MAX_AGE_SECS).is_none());
+        assert!(saved_entry_address(&entry, "original", 1001 + SAVED_ENTRY_MAX_AGE_SECS, SAVED_ENTRY_MAX_AGE_SECS).is_none());
+        assert_eq!(recent_public_entry(ip, 1000, 1001, SAVED_ENTRY_MAX_AGE_SECS), Some(ip));
+        assert!(recent_public_entry("10.10.34.36".parse().unwrap(), 1000, 1001, SAVED_ENTRY_MAX_AGE_SECS).is_none());
+        assert_eq!(parse_absolute_entry_ip(" ").unwrap(), None);
+        assert_eq!(parse_absolute_entry_ip(" 1.1.1.1 ").unwrap(), Some(ip));
+        assert!(parse_absolute_entry_ip("127.0.0.1").is_err());
+        assert!(parse_absolute_entry_ip("example.com").is_err());
+        assert!(parse_absolute_entry_ip("1.1.1.1:443").is_err());
+        let old: crate::parser::LibraryPreferences = serde_json::from_str(r#"{"starred":true}"#).unwrap();
+        assert!(old.absolute_entry_ip.is_none() && old.verified_absolute_entry.is_none());
+    }
 
     #[test]
     fn traffic_survives_counter_resets() {

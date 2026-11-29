@@ -7,10 +7,13 @@
 //! writes `Request`s as JSON lines; the helper answers with `Message`s.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+#[path = "singbox_options.rs"]
+pub mod singbox_options;
 
 /// Bumped when a request or message changes in a way the other side can't read.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Largest request accepted: a config, with room to spare.
 pub const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 /// The VPN adapter's name.
@@ -27,6 +30,7 @@ pub const KILL_SWITCH_FLAG: &str = "/run/phi2ray/kill-switch";
 pub enum Core {
     Xray,
     Tun,
+    Bridge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +47,7 @@ pub enum Command {
     StartXray { config: String, ports: Vec<u16> },
     /// Checked with `check_tun_config` first, since sing-box keeps network rights.
     StartTun { config: String },
+    StartBridge { config: String, port: u16, test: bool },
     Stop { core: Core },
     /// A throwaway xray for the delay test, listening on `port`.
     StartTest { config: String, port: u16 },
@@ -50,6 +55,7 @@ pub enum Command {
     KillSwitch { on: bool, allow_lan: bool },
     VerifyKillSwitch,
     VerifyXrayListeners { ports: Vec<u16> },
+    VerifyBridgeListener { port: u16 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,9 +130,123 @@ table inet phi2ray {{
 /// Removes the kill switch, whether or not it's there, in one transaction.
 pub const NFT_REMOVE: &str = "table inet phi2ray\ndelete table inet phi2ray\n";
 
+pub fn endpoint_bridge_config(endpoint: Value, port: u16, user: &str, password: &str) -> Value {
+    json!({
+        "log": { "level": "warn" },
+        "dns": {
+            "servers": [{ "tag": "remote", "type": "https", "server": "1.1.1.1", "detour": "vpn" }],
+            "final": "remote"
+        },
+        "inbounds": [{
+            "type": "mixed", "tag": "local", "listen": "127.0.0.1", "listen_port": port,
+            "users": [{ "username": user, "password": password }]
+        }],
+        "endpoints": [endpoint],
+        "route": {
+            "rules": [
+                { "inbound": ["vpn"], "action": "reject" },
+                { "inbound": ["local"], "action": "resolve", "server": "remote" }
+            ],
+            "final": "vpn", "default_domain_resolver": "remote"
+        }
+    })
+}
+
+pub fn singbox_bridge_config(outbounds: &[Value], port: u16, user: &str, password: &str) -> Value {
+    json!({
+        "log": { "level": "warn" },
+        "dns": {
+            "servers": [{ "tag": "remote", "type": "https", "server": "1.1.1.1", "detour": "hop-0" }],
+            "final": "remote"
+        },
+        "inbounds": [{
+            "type": "mixed", "tag": "local", "listen": "127.0.0.1", "listen_port": port,
+            "users": [{ "username": user, "password": password }]
+        }],
+        "outbounds": outbounds,
+        "route": { "final": "hop-0", "default_domain_resolver": "remote" }
+    })
+}
+
+pub fn check_bridge(cfg: &Value, port: u16) -> Result<(), String> {
+    if cfg.get("endpoints").is_some() {
+        return check_endpoint_bridge(cfg, port);
+    }
+    let outbounds = cfg["outbounds"].as_array().ok_or("Missing sing-box bridge outbounds.")?;
+    singbox_options::check_path(outbounds)?;
+    let user = &cfg["inbounds"][0]["users"][0];
+    let username = bridge_credential(&user["username"]).ok_or("Invalid sing-box bridge credentials.")?;
+    let password = bridge_credential(&user["password"]).ok_or("Invalid sing-box bridge credentials.")?;
+    if port < 1024 || *cfg != singbox_bridge_config(outbounds, port, username, password) {
+        return Err("Invalid sing-box bridge configuration.".into());
+    }
+    for (i, outbound) in outbounds.iter().enumerate() {
+        if outbound["tag"] != format!("hop-{i}") {
+            return Err("Invalid sing-box bridge outbound tag.".into());
+        }
+        if i + 1 == outbounds.len() {
+            if outbound.get("detour").is_some() ||
+                !outbound["server"].as_str().is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+            {
+                return Err("The outer sing-box server must be pinned to an IP.".into());
+            }
+        } else if outbound["detour"] != format!("hop-{}", i + 1) {
+            return Err("Invalid sing-box bridge detour.".into());
+        }
+    }
+    Ok(())
+}
+
+fn bridge_credential(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| (12..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Accept only a userspace bridge with a local authenticated listener. No input can
+/// add a listener, invoke a hook, read a file, select a system interface or change routing.
+fn check_endpoint_bridge(cfg: &Value, port: u16) -> Result<(), String> {
+    let fail = || "Invalid sing-box endpoint bridge configuration.".to_string();
+    let user = &cfg["inbounds"][0]["users"][0];
+    let Some(username) = bridge_credential(&user["username"]) else { return Err(fail()) };
+    let Some(password) = bridge_credential(&user["password"]) else { return Err(fail()) };
+    if port < 1024 {
+        return Err(fail());
+    }
+    let endpoint = &cfg["endpoints"][0];
+    if *cfg != endpoint_bridge_config(endpoint.clone(), port, username, password) {
+        return Err(fail());
+    }
+    if endpoint["type"] == "openconnect" {
+        return (singbox_options::check_openconnect(endpoint) && endpoint["server"].as_str()
+            .is_some_and(|s| s.parse::<std::net::SocketAddr>().is_ok_and(|s| s.port() > 0)))
+            .then_some(()).ok_or_else(fail);
+    }
+    let keys = |value: &Value, allowed: &[&str]| value.as_object().is_some_and(|obj| obj.keys().all(|key| allowed.contains(&key.as_str())));
+    if !keys(endpoint, &["type", "tag", "server", "server_port", "mode", "network", "username", "password",
+        "tls", "system", "route_no_pull", "allow_compression", "data_ciphers", "data_ciphers_fallback",
+        "auth", "mss_fix", "mss_fix_disabled", "explicit_exit_notify", "ping_interval", "ping_restart",
+        "ping_restart_disabled", "renegotiate_interval", "renegotiate_disabled", "mtu", "block_ipv6"])
+        || endpoint["type"] != "openvpn-client" || endpoint["tag"] != "vpn" || endpoint["mode"] != "tls"
+        || endpoint["system"] != false || endpoint["route_no_pull"] != true || endpoint["allow_compression"] != "no"
+        || !matches!(endpoint["network"].as_str(), Some("tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6"))
+        || !endpoint["server"].as_str().is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+        || !endpoint["server_port"].as_u64().is_some_and(|p| (1..=65535).contains(&p))
+    {
+        return Err(fail());
+    }
+    let tls = &endpoint["tls"];
+    if !keys(tls, &["server_name", "server_name_type", "certificate", "client_certificate", "client_key",
+        "peer_fingerprint", "remote_certificate_tls", "certificate_profile", "version_min", "version_max", "control_wrap"])
+        || tls["remote_certificate_tls"] != "server" || !matches!(tls["version_min"].as_str(), Some("1.2" | "1.3"))
+        || !matches!(tls["certificate_profile"].as_str(), Some("preferred" | "legacy" | "suiteb"))
+        || tls.get("control_wrap").is_some_and(|wrap| !keys(wrap, &["type", "key", "direction"]))
+    {
+        return Err(fail());
+    }
+    Ok(())
+}
+
 /// Accepts only the shape of config `tun.rs` builds. sing-box keeps network rights, and a config
-/// can name files (logs, caches, certificates) and open control ports, so the helper doesn't take
-/// the app's word for it: if a program ever got hold of the app, this is as far as it gets.
+/// can name files (logs, caches, certificates) and open control ports.
 pub fn check_tun_config(config: &Value, core_uid: u32) -> Result<(), String> {
     fn keys(what: &str, value: &Value, allowed: &[&str]) -> Result<(), String> {
         let map = value.as_object().ok_or_else(|| format!("{what} isn't an object"))?;
@@ -253,6 +373,27 @@ pub fn listener_pids(ports: &[u16]) -> Option<Vec<Vec<u32>>> {
             })
             .collect(),
     )
+}
+
+/// The privileged helper can inspect its own child's descriptors directly on every health check.
+/// Compare every matching kernel listener, so an unrelated socket cannot satisfy the check.
+pub fn owns_listeners(pid: u32, ports: &[u16]) -> bool {
+    let result = (|| {
+        let mut sockets = parse_listeners(&std::fs::read_to_string("/proc/net/tcp").ok()?);
+        if let Ok(v6) = std::fs::read_to_string("/proc/net/tcp6") {
+            sockets.extend(parse_listeners(&v6));
+        }
+        let owned: std::collections::HashSet<u64> = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter_map(|path| path.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+            .collect();
+        Some(ports.iter().all(|&port| {
+            let mut matches = sockets.iter().filter(|&&(p, _)| p == port).peekable();
+            matches.peek().is_some() && matches.all(|&(_, inode)| owned.contains(&inode))
+        }))
+    })();
+    result.unwrap_or(false)
 }
 
 /// Whether a process listens on all its ports, and nobody else does.

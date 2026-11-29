@@ -1,4 +1,8 @@
+import { api } from "./api";
+
 const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
+const MAX_FILES = 128;
+const MAX_WARNINGS = 8;
 
 const nativeFileMessages = {
   dark: "darkTunnelFile",
@@ -6,6 +10,7 @@ const nativeFileMessages = {
   ehi: "httpInjectorFile",
   sks: "socksHttpFile",
   nm: "netModFile",
+  npv: "unreadableNpvFile",
   ovpn: "openVpnFile",
 } as const;
 
@@ -16,6 +21,8 @@ export function importFileError(error: unknown) {
     }
     switch (error.message) {
       case "large": return "dropTooLarge";
+      case "many": return "dropTooManyFiles";
+      case "archive": return "dropInvalidArchive";
       case "npv": return "unreadableNpvFile";
       case "npvs": return "protectedNpvFile";
       case "npvs-passphrase": return "npvPassphraseFile";
@@ -26,22 +33,44 @@ export function importFileError(error: unknown) {
   return "dropUnreadable";
 }
 
-function isStandardConfig(text: string): boolean {
-  return /^\s*(?:vless|vmess|trojan|ss|socks5?):\/\//im.test(text)
-    || /^\s*\[Interface\]/im.test(text)
-    || /^\s*\[/.test(text)
-    || /^\s*\{/.test(text) && /"(?:outbounds|protocol)"\s*:/.test(text);
+type TranslateError = (key: ReturnType<typeof importFileError>) => string;
+type ConfigInput = { text: string; warnings: string[] };
+
+export function looksLikeOpenvpn(text: string): boolean {
+  return /^[ \t]*(?:(?:tls-)?client\b|dev[ \t]+tun\d*\b)/m.test(text) && /^[ \t]*remote[ \t]+\S+/m.test(text);
 }
 
-function isStandardFile(text: string): boolean {
-  if (isStandardConfig(text)) return true;
+export function looksLikeOpenNpv(text: string): boolean {
+  return /^NPVO1\r?\n/.test(text.trimStart());
+}
+
+function isStandardConfig(text: string): boolean {
+  return /^\s*(?:vless|vmess|trojan|ss|socks5?|hysteria2?|hy2|https?-proxy|tuic5?|anytls|ssh|naive\+(?:https|quic)):\/\//im.test(text)
+    || looksLikeOpenNpv(text)
+    || /^\s*\[Interface\]/im.test(text)
+    || /^\s*\[/.test(text)
+    || /^\s*\{/.test(text) && /"(?:outbounds|endpoints|type|protocol|format)"\s*:/.test(text)
+    || looksLikeOpenvpn(text);
+}
+
+function standardFile(text: string): string | undefined {
+  if (isStandardConfig(text)) return text;
   const base64 = text.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return false;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return;
   try {
-    return isStandardConfig(atob(base64));
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+    if (isStandardConfig(decoded)) return decoded;
   } catch {
-    return false;
+    // An opaque vendor export may be base64 text without a standard configuration inside.
   }
+}
+
+function archiveBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
 }
 
 function protectedNpvFile(bytes: Uint8Array): string | undefined {
@@ -65,36 +94,73 @@ export function canDropImport(data: DataTransfer | null): boolean {
   return !!data && (data.types.includes("Files") || data.types.includes("text/plain") || data.types.includes("text/uri-list"));
 }
 
-export async function readDroppedImport(data: DataTransfer): Promise<string> {
+export async function readDroppedImport(data: DataTransfer, translate: TranslateError): Promise<ConfigInput> {
   const files = Array.from(data.files);
-  if (files.length) return readImportFiles(files);
+  if (files.length) return readImportFiles(files, translate);
   const text = data.getData("text/plain") || data.getData("text/uri-list").split(/\r?\n/).filter((x) => !x.startsWith("#")).join("\n");
   if (new TextEncoder().encode(text).length > MAX_IMPORT_BYTES) throw new Error("large");
-  return text.trim();
+  return { text: text.trim(), warnings: [] };
 }
 
-export async function readImportFiles(files: File[]): Promise<string> {
+export async function readImportFiles(files: File[], translate: TranslateError): Promise<ConfigInput> {
+  if (files.length > MAX_FILES) throw new Error("many");
   if (files.reduce((total, file) => total + file.size + 1, 0) > MAX_IMPORT_BYTES) throw new Error("large");
   const parts: string[] = [];
-  for (const file of files) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const protectedFormat = protectedNpvFile(bytes);
-    if (protectedFormat) throw new Error(protectedFormat);
-    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" :
-      bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
-    const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-    const knownNative = Object.prototype.hasOwnProperty.call(nativeFileMessages, extension);
-    let content: string;
-    try {
-      content = new TextDecoder(encoding, { fatal: true }).decode(bytes).trim();
-      if (content.includes("\0")) throw new Error("binary");
-    } catch {
-      throw new Error(knownNative ? extension : /\.npvs?$/i.test(file.name) ? "npv" : "binary");
+  const warnings = new Set<string>();
+  const encoder = new TextEncoder();
+  let outputBytes = 0;
+  const warn = (message: string) => {
+    if (warnings.size < MAX_WARNINGS) warnings.add(message);
+  };
+  const append = (part: string) => {
+    const size = encoder.encode(part).length + 1;
+    if (outputBytes + size > MAX_IMPORT_BYTES) {
+      warn(translate("dropTooLarge"));
+      return;
     }
-    if (knownNative && content && !isStandardFile(content)) throw new Error(extension);
-    parts.push(content);
+    parts.push(part);
+    outputBytes += size;
+  };
+  for (const file of files) {
+    const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const nativeFormat = extension === "npvs" || extension === "npvo" ? "npv" : extension;
+    const knownNative = Object.prototype.hasOwnProperty.call(nativeFileMessages, nativeFormat);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const zip = bytes[0] === 0x50 && bytes[1] === 0x4b &&
+        ((bytes[2] === 3 && bytes[3] === 4) || (bytes[2] === 5 && bytes[3] === 6));
+      if (extension === "zip" || zip) {
+        try {
+          const archive = await api.readConfigArchive(archiveBase64(bytes));
+          if (archive.text) append(archive.text);
+          archive.errors.forEach(warn);
+        } catch (error) {
+          if (typeof error === "string") warn(error);
+          else throw new Error("archive");
+        }
+        continue;
+      }
+      const protectedFormat = protectedNpvFile(bytes);
+      if (protectedFormat) throw new Error(protectedFormat);
+      const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" :
+        bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+      let content: string;
+      try {
+        content = new TextDecoder(encoding, { fatal: true }).decode(bytes).trim();
+        if (content.includes("\0")) throw new Error("binary");
+      } catch {
+        throw new Error(knownNative ? nativeFormat : "binary");
+      }
+      if (!content) continue;
+      const standard = knownNative || files.length > 1 ? standardFile(content) : undefined;
+      if (knownNative && !standard) throw new Error(nativeFormat);
+      content = standard ?? content;
+      // Keep a multiline OpenVPN profile intact when it shares a batch with share links or JSON.
+      if (looksLikeOpenvpn(content)) content = JSON.stringify({ format: "openvpn", config: content });
+      append(content);
+    } catch (error) {
+      warn(translate(importFileError(error)));
+    }
   }
-  const text = parts.join("\n").trim();
-  if (new TextEncoder().encode(text).length > MAX_IMPORT_BYTES) throw new Error("large");
-  return text;
+  return { text: parts.join("\n").trim(), warnings: [...warnings] };
 }
