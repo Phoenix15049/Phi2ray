@@ -181,6 +181,7 @@ export type ConnectionInfo = {
   checkedAt: number;
 };
 
+export type LogPage = { lines: string[]; next: number; kept: number };
 export type DelayResult = { id: string; ms: number | null };
 export type SubscriptionResult = { groupId: string; count: number; skipped: number };
 
@@ -237,7 +238,8 @@ export const api = {
   /** The SOCKS link including its password; fetched only when the user copies it. */
   socksUrl: () => backend.call<string>("socks_url"),
   httpUrl: () => backend.call<string>("http_url"),
-  getLogs: () => backend.call<string[]>("get_logs"),
+  /** Lines after `since` (all kept lines without it), the next number to ask for, and how many the log keeps. */
+  getLogs: (since?: number) => backend.call<LogPage>("get_logs", { since }),
   clearLogs: () => backend.call<void>("clear_logs"),
   testDelays: (ids: string[] = []) => backend.call<void>("test_delays", { ids }),
   about: () => backend.call<About>("about"),

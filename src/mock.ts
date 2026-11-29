@@ -80,6 +80,12 @@ let session: Session | null =
       }
     : null;
 const logs: string[] = [];
+/** Lines ever logged, like the backend's numbering: a clear keeps counting. */
+let logTotal = 0;
+const log = (...lines: string[]) => {
+  logs.push(...lines);
+  logTotal += lines.length;
+};
 
 const blocked = params.get("demo") === "blocked";
 const mockStatus = () => ({
@@ -223,7 +229,7 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
     setTimeout(() => {
       if (session) session = { ...session, health: { ok: true, ms: 184, checkedAt: Date.now() }, exit: { ip: "2.59.135.114", country: "DE" } };
     }, 1500);
-    logs.push("[app] Connecting (mock)", "[xray] Xray 26.10.21 started (mock)");
+    log("[app] Connecting (mock)", "[xray] Xray 26.10.21 started (mock)");
     return session;
   },
   disconnect: () => {
@@ -314,7 +320,11 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
       checkedAt: Date.now(),
     };
   },
-  get_logs: () => [...logs],
+  get_logs: ({ since }) => {
+    const first = logTotal - logs.length;
+    const skip = since == null ? 0 : Math.min(Math.max(since - first, 0), logs.length);
+    return { lines: logs.slice(skip), next: logTotal, kept: logs.length };
+  },
   clear_logs: () => {
     logs.length = 0;
   },

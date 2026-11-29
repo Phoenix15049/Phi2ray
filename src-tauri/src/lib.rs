@@ -824,9 +824,10 @@ async fn connection_info(app: AppHandle) -> Result<netinfo::Report, String> {
     Ok(report)
 }
 
+/// Only the lines the window hasn't seen yet; see `LogBuf::page`.
 #[tauri::command]
-fn get_logs(state: State<AppState>) -> Vec<String> {
-    state.logs.lock().unwrap().all()
+fn get_logs(state: State<AppState>, since: Option<u64>) -> xray::LogPage {
+    state.logs.lock().unwrap().page(since)
 }
 
 #[tauri::command]
@@ -873,38 +874,82 @@ pub(crate) async fn run_delay_tests(
 
     let target = Arc::new(target);
     let on_result = Arc::new(on_result);
-    for profiles in profiles.chunks(DELAY_TEST_PARALLEL) {
-        let tasks: Vec<_> = profiles.iter().cloned().map(|p| {
-            let (app, exe, assets, target, batch) = (app.clone(), exe.clone(), assets.clone(), target.clone(), batch.clone());
-            let on_result = on_result.clone();
-            tauri::async_runtime::spawn(async move {
-                let _batch = batch;
-                let id = p.id.clone();
-                let prepared = match p.validated() {
-                    Err(error) => {
-                        xray::push_log(&app.state::<AppState>().logs, format!("[app] {error}"));
-                        None
-                    }
-                    Ok(p) if p.uses_bridge()
-                        || (p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err()) => {
+    run_windowed(profiles, DELAY_TEST_PARALLEL, |p| {
+        let (app, exe, assets, target, batch) = (app.clone(), exe.clone(), assets.clone(), target.clone(), batch.clone());
+        let on_result = on_result.clone();
+        async move {
+            let _batch = batch;
+            let id = p.id.clone();
+            let prepared = match p.validated() {
+                Err(error) => {
+                    xray::push_log(&app.state::<AppState>().logs, format!("[app] {error}"));
+                    None
+                }
+                Ok(p) if p.uses_bridge()
+                    || (p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err()) => {
                     blocking(app.clone(), move |_, state| {
-                            connection::resolve_profile_server(state, &p).map(|ip| connection::pin_address(&p, ip))
+                        connection::resolve_profile_server(state, &p).map(|ip| connection::pin_address(&p, ip))
                     }).await.ok().and_then(Result::ok)
-                    }
-                    Ok(p) => Some(p),
-                };
-                let ms = match prepared {
-                    Some(profile) => delay::test(&exe, &assets, &profile, &target).await,
-                    None => None,
-                };
-                let result = DelayResult { id, ms };
-                on_result(&result);
-                let _ = app.emit("delay", result);
-            })
-        }).collect();
-        for task in tasks { let _ = task.await; }
-    }
+                }
+                Ok(p) => Some(p),
+            };
+            let ms = match prepared {
+                Some(profile) => delay::test(&exe, &assets, &profile, &target).await,
+                None => None,
+            };
+            let result = DelayResult { id, ms };
+            on_result(&result);
+            let _ = app.emit("delay", result);
+        }
+    }).await;
     Ok(())
+}
+
+/// Runs `work` for every item with at most `limit` running at once. A sliding window: each one
+/// that ends frees its slot for the next item straight away, so a single server that runs into
+/// its timeout holds up only its own slot, not the finished tests next to it.
+async fn run_windowed<T, F>(items: Vec<T>, limit: usize, work: impl Fn(T) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(limit.max(1)));
+    let mut tasks = Vec::with_capacity(items.len());
+    for item in items {
+        // The semaphore is never closed, so this only waits for a free slot.
+        let Ok(slot) = slots.clone().acquire_owned().await else { break };
+        let job = work(item);
+        tasks.push(tauri::async_runtime::spawn(async move {
+            let _slot = slot;
+            job.await;
+        }));
+    }
+    for task in tasks { let _ = task.await; }
+}
+
+#[cfg(test)]
+#[test]
+fn windowed_tests_refill_a_slot_as_soon_as_it_frees() {
+    use std::sync::atomic::AtomicUsize;
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let (r, m, f) = (running.clone(), most.clone(), finished.clone());
+    tauri::async_runtime::block_on(run_windowed((0..8).collect(), 3, move |i: u32| {
+        let (running, most, finished) = (r.clone(), m.clone(), f.clone());
+        async move {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            // The first item is the slow server; the rest answer quickly.
+            tokio::time::sleep(Duration::from_millis(if i == 0 { 400 } else { 20 })).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            finished.lock().unwrap().push(i);
+        }
+    }));
+    let finished = finished.lock().unwrap();
+    assert_eq!(finished.len(), 8);
+    assert!(most.load(Ordering::SeqCst) <= 3, "never more than the limit at once");
+    // With fixed batches items 3..8 would wait for item 0; in a window they all end before it.
+    assert_eq!(finished.last(), Some(&0));
 }
 
 #[tauri::command]

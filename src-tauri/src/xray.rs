@@ -64,6 +64,7 @@ impl LogBuf {
         }
     }
 
+    #[cfg(test)]
     pub fn all(&self) -> Vec<String> {
         self.lines.iter().cloned().collect()
     }
@@ -78,9 +79,25 @@ impl LogBuf {
         (lines[keep..].to_vec(), self.total)
     }
 
+    /// What the window's log view needs to stay in step without fetching every line each time:
+    /// the lines after `since` (all kept lines when `None`), the number to ask for next, and how
+    /// many lines the log keeps now. A reader appends `lines` and keeps only the newest `kept`,
+    /// which drops whatever the log dropped (its limit, or a clear) since the last read.
+    pub fn page(&self, since: Option<u64>) -> LogPage {
+        let (lines, next) = self.since(since, usize::MAX);
+        LogPage { lines, next, kept: self.lines.len() }
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
     }
+}
+
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct LogPage {
+    pub lines: Vec<String>,
+    pub next: u64,
+    pub kept: usize,
 }
 
 /// A running core. On Linux, once the helper is up, it starts them as their own account.
@@ -462,7 +479,7 @@ pub fn version(exe: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::LogBuf;
+    use super::{LogBuf, LogPage};
 
     #[cfg(not(windows))]
     #[test]
@@ -499,6 +516,38 @@ mod tests {
         assert_eq!(logs.since(Some(6), usize::MAX), (vec![], 6));
         logs.push("line 6".into());
         assert_eq!(logs.since(Some(6), usize::MAX).0, vec!["line 6".to_string()]);
+    }
+
+    /// Mirrors what the window does with each page: append, then keep the newest `kept`.
+    fn follow(view: &mut Vec<String>, cursor: &mut Option<u64>, logs: &LogBuf) {
+        let page = logs.page(*cursor);
+        view.extend(page.lines);
+        let extra = view.len().saturating_sub(page.kept);
+        view.drain(..extra);
+        *cursor = Some(page.next);
+    }
+
+    #[test]
+    fn a_following_reader_always_matches_the_log() {
+        let mut logs = LogBuf::default();
+        let (mut view, mut cursor) = (Vec::new(), None);
+        for i in 0..3 { logs.push(format!("line {i}")); }
+        follow(&mut view, &mut cursor, &logs);
+        assert_eq!(view, logs.all());
+        // Nothing new: an empty page that keeps what the reader has.
+        assert_eq!(logs.page(cursor), LogPage { lines: vec![], next: 3, kept: 3 });
+        // New lines past a smaller limit, some of which the reader never saw.
+        logs.set_limit(2);
+        for i in 3..7 { logs.push(format!("line {i}")); }
+        follow(&mut view, &mut cursor, &logs);
+        assert_eq!(view, logs.all());
+        // A clear followed by new lines before the next read.
+        logs.clear();
+        logs.push("line 7".into());
+        follow(&mut view, &mut cursor, &logs);
+        assert_eq!(view, ["line 7"]);
+        // A reader that starts fresh gets everything kept.
+        assert_eq!(logs.page(None).lines, logs.all());
     }
 
     #[test]

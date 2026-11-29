@@ -116,7 +116,8 @@ export default function App() {
   const deck = useDeck(shell);
   const prefersDark = usePrefersDark();
   const [addPreset, setAddPreset] = useState<{ kind: AddKind; text: string; dropped?: boolean }>({ kind: "links", text: "" });
-  const [logs, setLogs] = useState<string[]>([]);
+  // `next` numbers the line after the last one held, so each line keeps a stable key.
+  const [logs, setLogs] = useState<{ lines: string[]; next: number }>({ lines: [], next: 0 });
   const [about, setAbout] = useState<About | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
@@ -258,16 +259,39 @@ export default function App() {
   }, [live]);
 
   // Logs are fetched only while visible, so a busy core never slows the window.
+  // After the first read only new lines are fetched; keeping the newest `kept` drops whatever
+  // the backend dropped (its line limit, or a clear) in between.
   useEffect(() => {
     if (sheet !== "logs") return;
-    const load = () =>
+    let cursor: number | null = null;
+    let busy = false;
+    let stopped = false;
+    const load = () => {
+      if (busy) return;
+      busy = true;
       api
-        .getLogs()
-        .then((next) => setLogs((now) => (now.length === next.length && now[now.length - 1] === next[next.length - 1] ? now : next)))
-        .catch(() => {});
+        .getLogs(cursor ?? undefined)
+        .then((page) => {
+          if (stopped) return;
+          const fresh = cursor === null;
+          cursor = page.next;
+          setLogs((now) => {
+            if (!fresh && !page.lines.length && now.lines.length <= page.kept) return now;
+            const lines = fresh ? page.lines : [...now.lines, ...page.lines];
+            return { lines: lines.length > page.kept ? lines.slice(lines.length - page.kept) : lines, next: page.next };
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          busy = false;
+        });
+    };
     load();
     const timer = setInterval(load, 1000);
-    return () => clearInterval(timer);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
   }, [sheet]);
 
   // Follows new lines, unless the user scrolled up to read.
@@ -692,15 +716,14 @@ export default function App() {
     return `${days} ${t("daysLeft")}`;
   };
 
-  const logLines = useMemo(
-    () =>
-      logs.map((line, i) => (
-        <div key={i} className={`log-line ${logTag(line)}`}>
-          {line}
-        </div>
-      )),
-    [logs],
-  );
+  const logLines = useMemo(() => {
+    const first = logs.next - logs.lines.length;
+    return logs.lines.map((line, i) => (
+      <div key={first + i} className={`log-line ${logTag(line)}`}>
+        {line}
+      </div>
+    ));
+  }, [logs]);
 
   const word = absoluteWaiting ? t("absoluteWaiting") : blocked ? t("blockedTitle") : unhealthy ? t("noInternet") : t(PHASE_LABEL[phase]);
   const serverName = selected ? selected.name : t("noServerSelected");
@@ -1179,10 +1202,14 @@ export default function App() {
             onClose={() => setSheet(null)}
             actions={
               <div className="head-actions">
-                <button className="btn small" onClick={() => copy(logs.join("\n"))} disabled={!logs.length}>
+                <button className="btn small" onClick={() => copy(logs.lines.join("\n"))} disabled={!logs.lines.length}>
                   {t("copy")}
                 </button>
-                <button className="btn small" onClick={() => api.clearLogs().then(() => setLogs([]))} disabled={!logs.length}>
+                <button
+                  className="btn small"
+                  onClick={() => api.clearLogs().then(() => setLogs((now) => ({ lines: [], next: now.next })))}
+                  disabled={!logs.lines.length}
+                >
                   {t("clear")}
                 </button>
               </div>
@@ -1196,7 +1223,7 @@ export default function App() {
                 logFollow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
               }}
             >
-              {logs.length ? (
+              {logs.lines.length ? (
                 logLines
               ) : (
                 <div className="log-empty">{t("noLogs")}</div>
