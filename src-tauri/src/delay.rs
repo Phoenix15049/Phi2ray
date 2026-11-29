@@ -53,6 +53,7 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
     let exe = if bridge { bridge_exe.as_path() } else { exe };
     crate::xray::verify(exe).ok()?;
     let mut cmd = Command::new(exe);
+    crate::platform::clean_child_environment(cmd.as_std_mut());
     if bridge {
         cmd.args(["run", "-c", "stdin", "--disable-color"]);
     } else {

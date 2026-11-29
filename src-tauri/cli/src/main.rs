@@ -378,6 +378,11 @@ fn print_status(s: &StatusView) {
                 0 => String::new(),
                 n => format!(", {n} reconnect{}", plural(n as usize)),
             };
+            let drops = match s.drops {
+                0 => String::new(),
+                n => format!(", dropped {n} time{}", plural(n as usize)),
+            };
+            let reconnects = format!("{drops}{reconnects}");
             row("Connected", &format!("{}{reconnects}", duration_since(since)));
         }
         if let Some(port) = s.socks_port {

@@ -29,52 +29,63 @@ You paste a link, press the big button, and your whole computer goes through you
 connection drops, your traffic waits for it to come back instead of quietly going out over your
 real network. That's most of what Phi2ray is about.
 
+[Xray-core](https://github.com/XTLS/Xray-core) handles the protocols and
+[sing-box](https://github.com/SagerNet/sing-box) the VPN adapter. Phi2ray is the small Rust app in
+between that sets them up safely, watches them, and stays out of your way.
+
+## Contents
+
+- [Why I made it](#why-i-made-it)
+- [What's new in 0.2.4](#whats-new-in-024)
+- [Install](#install)
+- [First steps](#first-steps)
+- [Supported configurations](#supported-configurations)
+- [Features](#features)
+- [Privacy and security](#privacy-and-security)
+- [From the terminal](#from-the-terminal)
+- [Build it yourself](#build-it-yourself)
+- [Publish a release](#publish-a-release)
+- [Verify the release files](#verify-the-release-files)
+- [Things people ask](#things-people-ask)
+
 ## Why I made it
 
 I use Xray configs every day, and I kept running into the same two problems. Some clients had so
 many options that I was never sure what I'd turned on. Others looked simple but did things I wasn't
 comfortable with: a SOCKS port open on `1080` for any program to find, DNS going straight to my ISP,
-and a few seconds of leaking every time the connection hiccuped.
-
-So I wrote my own. [Xray-core](https://github.com/XTLS/Xray-core) handles the protocols and
-[sing-box](https://github.com/SagerNet/sing-box) the VPN adapter. Phi2ray is the small Rust app in
-between that sets them up safely, watches them, and stays out of your way.
+and a few seconds of leaking every time the connection hiccuped. So I wrote my own.
 
 ## What's new in 0.2.4
 
-- Import OpenVPN profiles, supported sing-box outbounds and chains, OpenConnect endpoints,
-  MASQUE Xray outbounds and ZIP bundles.
-- File import keeps the supported entries of a mixed selection and explains skipped formats.
-- Console disable cancels pending requests. Windows Console response I/O has a deadline,
-  and direct DNS tests are synchronized with connection switching.
-- Preserves damaged proxy recovery files, escapes control characters in logs, and reuses
-  the traffic counter's HTTP client.
+**New**
 
-## What's new in 0.2.3
+- **Clash / Mihomo and SIP008 subscriptions.** `proxies:` YAML files and SIP008 JSON import like
+  any other subscription, by link, file, drag-and-drop or ZIP. Each entry passes the same checks
+  as a share link.
+- **Drop counter.** When the connection drops and comes back by itself, a small badge next to the
+  clock counts it. Hover or focus it to see when each drop started and how long it lasted. It
+  resets when you connect by hand.
+- **Absolute theme.** While Absolute is on, the whole app takes on its own palette (parchment and
+  indigo in light mode, a midnight-and-gold vault in dark mode), so you always know it's on.
+- **Updates.** Phi2ray checks GitHub for a new release once a day, only while connected and
+  through your server. On Windows, *Update* downloads the release, verifies it and restarts as the
+  new version. *Settings → About* has *Check now* and the on/off switch.
+- Import OpenVPN profiles, supported sing-box outbounds and chains, OpenConnect endpoints, MASQUE
+  Xray outbounds and ZIP bundles. File import keeps the supported entries of a mixed selection
+  and explains skipped formats.
 
-- Absolute applies Windows location protection before connecting and offers an optional
-  Chrome and Edge policy. It tries the selected server when enabled.
-- Connection settings include a configurable startup timeout. Pressing Connect with an empty
-  list opens Add and checks the clipboard.
-- Import standard SOCKS5 links and see format-specific guidance for files from other clients.
-- Manual HTTP proxy and traffic statistics use authenticated loopback endpoints. Saved
-  profiles are checked before they can start a core.
-- The Windows kill switch uses the TUN interface identity and limits DHCP to the Windows
-  DHCP service. Subscription refresh cannot switch to a direct connection during reconnects.
-- AppImage VPN mode uses the same-version helper installed by a Linux package.
-- Windows executables include full product and file version information. GitHub Actions checks
-  the executable's metadata and reports whether release signing is configured.
+**Security**
 
-## What's new in 0.2.2
+- Windows: the elevated app drops environment variables that WebView2, .NET, Go and the cores
+  read, and starts every program with a minimal environment; libraries load from System32 only;
+  the running exe is locked so it can't be swapped.
+- Linux: the root helper talks over a private socket pair, re-encodes every config it checks,
+  validates Xray configs too, and gives sing-box the process-lookup capabilities only when the
+  split tunnel lists apps.
+- Faster server tests (a sliding window instead of fixed batches) and a log view that fetches only
+  new lines.
 
-- Import advanced Xray JSON and XHTTP profiles, plus single-peer WireGuard and compatible
-  TunSafe configs. Import standard Xray, share-link and WireGuard exports from NPV.
-- Manage groups and servers with context menus, favorites, per-group latency sorting,
-  animated drag reordering, and file or text import into a chosen group.
-- **Absolute on Windows** adds a confirmation shortcut and applies the exit-derived
-  timezone under the strict network policy, with restoration when disabled.
-- Connection info uses updated HTTPS geolocation providers and shows the source of
-  the exit-address risk score, with IPQuery as a fallback.
+Earlier versions are described on the [releases page](https://github.com/Phoenix15049/Phi2ray/releases).
 
 ## Install
 
@@ -93,14 +104,13 @@ Linux builds are for 64-bit Intel and AMD and need Ubuntu 22.04, Debian 12, Fedo
 ### Windows
 
 Run the exe. Windows asks for administrator rights, which the VPN adapter and the firewall rules
-need. There's nothing to install.
+need. There's nothing to install, and later versions can update the same file in place.
 
-Check the release notes for the Windows executable's signing status. In File Explorer, the
-executable's **Properties → Details** lists the product, version and developer. For a signed
-build, **Properties → Digital Signatures** displays the certificate's publisher. Windows may
-show **Unknown publisher** for an unsigned file. SmartScreen can also warn about a newly
-released signed file while it builds reputation. Verify the download before running it.
-[Microsoft's SmartScreen guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+Check the release notes for the executable's signing status. **Properties → Details** lists the
+product, version and developer; for a signed build, **Properties → Digital Signatures** shows the
+publisher. Windows may show **Unknown publisher** for an unsigned file, and SmartScreen can warn
+about a newly released file while it builds reputation. Verify the download before running it
+([below](#verify-the-release-files)).
 
 ### Linux
 
@@ -127,167 +137,181 @@ chmod +x Phi2ray-*-linux-x86_64.AppImage
 ./Phi2ray-*-linux-x86_64.AppImage
 ```
 
-The AppImage can run in System proxy or Manual mode by itself, with the kill switch turned off.
-VPN mode and the kill switch require the matching system package, which installs the privileged
-helper. The system asks for permission when the helper starts.
+The AppImage runs System proxy and Manual mode by itself, with the kill switch off. VPN mode and
+the kill switch need the matching system package, which installs the privileged helper. The
+system asks for your password when the helper starts.
 
 ## First steps
 
 1. Click **Add** and paste a server link or subscription URL, or choose a config file.
 2. Press the power button.
 
-With an empty list, the power button opens **Add** and offers a supported clipboard config,
-just like the **Add** button.
+With an empty list, the power button opens **Add** and offers a supported config from the
+clipboard.
 
-## What you get
+## Supported configurations
 
-### Supported formats
+Phi2ray builds its own listeners, DNS, logs and routes. From an imported profile it takes only the
+connection settings, so a provider's file can never open a port, write a file or change your
+routing. Every format below ends up in the same checks: unverified TLS, unknown options and
+unsupported transports are refused with an explanation instead of being guessed at.
 
-- `vless://`, `vmess://`, `trojan://` and `ss://` links, plus base64 lists, with REALITY, XHTTP,
-  WebSocket, gRPC, HTTPUpgrade and TLS.
-- Standard `socks5://` and `socks://` links, with optional username/password. Plain SOCKS5
-  is unencrypted and is rejected by Absolute.
-- `http-proxy://` and `https-proxy://` links, with optional credentials. HTTP(S) web
-  URLs go to **Subscription**.
-- Hysteria 2 links (`hysteria2://`, `hy2://`) and native Xray v2 Hysteria outbounds with
-  verified TLS, one UDP port, and optional certificate pin. Single-port links using Salamander
-  go through sing-box. Port hopping is unsupported.
-- Xray JSON exports and standalone outbounds (VLESS, VMess, Trojan, Shadowsocks, HTTP, SOCKS,
-  Hysteria 2, WireGuard and MASQUE CONNECT-IP),
-  including JSON arrays and base64 JSON subscriptions. XHTTP extra/download settings, VLESS
-  encryption and TLS certificate pins are preserved. Paste JSON in **Add → Links**.
-- Subscriptions that refresh by themselves and show your remaining data and days.
-- Three modes: **VPN** for the whole system, **System proxy** for apps that follow the system's
-  proxy settings, and **Proxy only** if you'd rather point apps at it yourself. System proxy's
-  HTTP listener is usable by other local accounts. VPN or Proxy only with credentials keep the
-  proxy endpoints private on shared computers.
-- A real test: it sends a request through each server, so a server that's up but not working
-  shows as failed. Unsafe servers get a small ⚠.
-- **Connection timeout** defaults to Automatic. Choose 5–120 seconds to require a successful
-  response from the configured test URL through the private proxy before opening user routes.
-  The timer starts when the local proxy is ready. Automatic keeps the background health checks.
-  In Automatic, sing-box bridge profiles wait up to 20 seconds for their first successful probe.
+### Share links
 
-Phi2ray builds its own listeners, DNS, logs and routes from the imported connection settings.
-Xray `proxySettings` chains, reverse proxies and external certificate files are unsupported.
-Use a trusted certificate or `pinnedPeerCertSha256` for Xray servers. MASQUE accepts Xray JSON
-with verified TLS and HTTP/2 or HTTP/3.
+| Protocol | Links | Notes |
+|---|---|---|
+| VLESS | `vless://` | TCP/RAW, WebSocket, gRPC, HTTPUpgrade, XHTTP, mKCP; TLS, REALITY, Vision flow, VLESS encryption, XHTTP `extra` |
+| VMess | `vmess://` (v2rayN JSON) | Same transports as VLESS |
+| Trojan | `trojan://` | Same transports, TLS |
+| Shadowsocks | `ss://` (SIP002 and legacy) | Including 2022 ciphers; plugins unsupported |
+| SOCKS5 | `socks5://`, `socks://` | Optional username/password. Plain SOCKS5 is unencrypted |
+| HTTP(S) proxy | `http-proxy://`, `https-proxy://` | Optional credentials. Plain `https://` URLs go to **Subscription** |
+| Hysteria 2 | `hysteria2://`, `hy2://` | Verified TLS, one UDP port, optional certificate pin; Salamander through sing-box. Port hopping unsupported |
+| TUIC v5 | `tuic://` | Through sing-box |
+| AnyTLS | `anytls://` | Through sing-box |
+| Hysteria 1 | `hysteria://` | Through sing-box |
+| NaïveProxy | `naive+https://`, `naive+quic://` | System-trusted certificate |
+| SSH | `ssh://` | Password and a URL-encoded pinned `host_key` |
+
+### Files and subscriptions
+
+| Format | How to import |
+|---|---|
+| Plain or base64 link lists | Subscription URL, paste, file |
+| **Clash / Mihomo YAML** (`proxies:`) | Subscription URL, file (`.yaml`, `.yml`), paste, ZIP |
+| **SIP008** JSON (`{"version": 1, "servers": [...]}`) | Subscription URL, file, paste |
+| Xray JSON: full exports, standalone outbounds, arrays, base64 JSON subscriptions | Paste in **Add → Links**, file |
+| sing-box JSON: outbounds, endpoints, chains of up to four hops | Paste, file |
+| WireGuard / TunSafe `.conf` (single peer, UDP) | Paste, file |
+| OpenVPN `.ovpn` (inline certificates and credentials, TCP/UDP) | File, paste, ZIP |
+| NPV / NapsternetV open exports (`NPVO1`) | `.npvs`/`.npvo` file, ZIP |
+| ZIP of any of the above | File or drop (in memory, up to 128 entries and 8 MiB) |
+
+**Clash / Mihomo** entries supported: `vless` (including REALITY), `vmess`, `trojan`, `ss`,
+`hysteria2`, `tuic`, `anytls`, `socks5`, `http`, `ssh` (password and one pinned host key) and
+single-peer `wireguard`, with `tcp`, `ws`, `grpc`, `xhttp` and HTTP-header transports. Proxy
+groups, rules, DNS and other settings in the file are ignored. YAML anchors, aliases and tags
+are refused, so a file can't expand itself.
+
+**Xray JSON** covers VLESS, VMess, Trojan, Shadowsocks, HTTP, SOCKS, Hysteria 2, WireGuard and
+MASQUE CONNECT-IP, with XHTTP extra/download settings, VLESS encryption and TLS certificate pins.
+Xray `proxySettings` chains, reverse proxies and external certificate files are unsupported. Use a
+trusted certificate or `pinnedPeerCertSha256`.
 
 ### sing-box profiles
 
 | Protocol | Import format |
-| --- | --- |
-| TUIC v5, AnyTLS, Hysteria 1 | `tuic://`, `anytls://`, `hysteria://` and JSON |
+|---|---|
+| TUIC v5, AnyTLS, Hysteria 1 | Links and JSON |
 | Hysteria 2 | JSON and single-port Salamander links |
-| NaïveProxy | `naive+https://`, `naive+quic://` and JSON with a system-trusted certificate |
-| SSH | JSON with a pinned `host_key` and a password or inline private key. `ssh://` links support password and a URL-encoded `host_key`. |
+| NaïveProxy | Links and JSON with a system-trusted certificate |
+| SSH | JSON with a pinned `host_key` and a password or inline private key |
 | Snell | JSON for v4 and v6 |
 | ShadowTLS 3 | JSON chain with a Shadowsocks outbound using the ShadowTLS hop as its `detour` |
-| SOCKS5, HTTP(S), Shadowsocks, VLESS, VMess, Trojan | JSON subset for the bundled core. VLESS, VMess and Trojan require TLS in this importer. |
-| OpenConnect | A single userspace endpoint in JSON with password or session cookie and verified TLS |
+| SOCKS5, HTTP(S), Shadowsocks, VLESS, VMess, Trojan | JSON subset; VLESS, VMess and Trojan need TLS here |
+| OpenConnect | One userspace endpoint in JSON, with password or session cookie and verified TLS |
 
-Paste an outbound or an export containing one proxy path in **Add → Links**. For a chain of up
-to four outbounds, use `route.final` to select the exit and connect the hops with `detour`.
-Use literal IPs for inner hops and set TLS `server_name` to keep certificate verification.
-Use the app's own settings for routes and DNS. Profiles run in ordinary VPN and proxy modes.
-Absolute still requires a compatible Xray profile.
+For a chain of up to four outbounds, use `route.final` to select the exit and connect the hops
+with `detour`. Use literal IPs for inner hops and set TLS `server_name` to keep certificate
+verification. These profiles run in VPN and proxy modes; Absolute needs an Xray profile.
 
-Mieru, TrustTunnel, AmneziaWG, DNSTT, VayDNS, MasterDNS and XDRIVE are unsupported. Imports
-cannot start a new executable or apply a full provider configuration as-is.
+### More about some formats
 
-### Config files and archives
+- **OpenVPN** covers single-server TLS client profiles with inline trusted CA certificates or
+  SHA-256 pins, optional inline client certificates, keys and username/password. The bundled
+  sing-box endpoint runs in userspace with Phi2ray's routing. External files, scripts, plugins,
+  unrecognised directives and the profile's own routes and DNS are refused or ignored.
+- **WireGuard** supports IPv4/IPv6 addresses, AllowedIPs, DNS IPs, MTU, preshared keys and
+  keepalive. Hooks, custom routing tables and TunSafe's TCP transport produce an import error.
+  To reach a private subnet through WireGuard in VPN mode, turn off **Local network outside the
+  VPN**. Absolute needs a full IPv4 route.
+- **NPV**: open `NPVO1` exports import their VLESS, VMess, Trojan, Shadowsocks and compatible Xray
+  JSON entries. Encrypted `NPVS` files, and entries their creator restricted, stay locked by
+  design: ask the provider for an open export, a standard link or Xray JSON.
+- **App containers** from DarkTunnel (`.dark`), HTTP Custom (`.hc`), HTTP Injector (`.ehi`),
+  SocksHTTP (`.sks`) and NetMod (`.nm`) are recognised, and the import explains which standard
+  export to ask for instead.
 
-- OpenVPN `.ovpn` support covers single-server TCP/UDP TLS client profiles with inline trusted
-  CA certificates or SHA-256 certificate pins, optional inline client certificates and keys,
-  and inline username/password. The bundled sing-box endpoint runs in userspace with Phi2ray's
-  routing. VPN, System proxy and Proxy only modes can use it. Absolute requires another protocol.
-  Hostnames sent to the endpoint use Cloudflare DoH through the OpenVPN connection. External
-  files, scripts, plugins and unrecognised directives are rejected. System routing and DNS
-  options from the profile or peer are ignored.
-- Choose or drop a ZIP of supported config files. Extraction stays in memory, with up to 128
-  entries and an 8 MiB archive and expanded-data limit. Supported entries are available for
-  import while unsupported entries are reported. Nested archives and symlinks are skipped.
+### Not supported
 
-- Paste or choose a standard WireGuard or compatible TunSafe `.conf` under **Add → Links**.
-  Single-peer UDP client configs support IPv4/IPv6 addresses, AllowedIPs, DNS IPs, MTU,
-  preshared keys and keepalive. The config's DNS servers handle names resolved inside the
-  WireGuard outbound. VPN-mode DNS for system apps still follows Phi2ray's DNS settings.
-- System hooks, custom routing tables, TunSafe's TCP transport and other unsupported options
-  produce an import error. For peers with restricted AllowedIPs, use a delay/health URL
-  reachable through that peer. To reach a private subnet through WireGuard in VPN mode,
-  turn off **Local network outside the VPN**.
-  Absolute requires a full IPv4 route.
-- Open NPV/NapsternetV exports with the `NPVO1` header can be imported as `.npvs` files,
-  including inside ZIP. Supported entries include VLESS, VMess, Trojan, Shadowsocks and
-  compatible embedded Xray JSON. Entries with creator restrictions are skipped with an error.
-  For encrypted `NPVS` files, request an open NPV export, a standard link or compatible JSON
-  from the provider. [NPV format reference](https://github.com/TheLouisMahdi/npvt-terminal-converter/blob/main/docs/NPVS.md)
-- The file picker and drag-and-drop recognise DarkTunnel (`.dark`), HTTP Custom (`.hc`),
-  HTTP Injector (`.ehi`), SocksHTTP (`.sks`) and NetMod (`.nm`). These app-specific containers
-  require a supported standard export from the original app or the provider. The import dialog
-  identifies the format and shows available alternatives.
+ShadowsocksR, Mieru, TrustTunnel, AmneziaWG, DNSTT, VayDNS, MasterDNS and XDRIVE need cores that
+Phi2ray doesn't ship. Every bundled core is built by its own project, pinned by hash and checked
+before it runs, and adding more is a decision for a later version rather than something an
+import can do. Imports can never start a new program or apply a provider's whole configuration
+as-is.
+
+## Features
+
+### Three modes
+
+- **VPN** sends the whole system through a virtual network adapter.
+- **System proxy** covers apps that follow the system's proxy settings. Its HTTP port is open to
+  other local programs, for compatibility.
+- **Proxy only** gives you local SOCKS and HTTP ports, protected with a password. Click an
+  endpoint to copy its URL.
 
 ### Connection protection
 
-- **Absolute (Windows).** An optional strict mode in Settings → Protection with its own status
-  badge. It rejects profiles marked unencrypted or unverified, requires whole-system VPN and
-  kill switch, suspends all direct bypasses, blocks
-  IPv6 user traffic and uses encrypted DNS through the tunnel. User traffic stays blocked while
-  the protected IPv4 exit and its estimated timezone are checked. On enable, Absolute backs up
-  the Windows settings, applies the Windows Location block and switches off automatic timezone
-  adjustment before the first connection. It immediately tries the selected server, or the first
-  server if none is selected. An opted-in Chrome/Edge policy also blocks geolocation by default.
-  Site exceptions managed by your organisation can take precedence. The timezone follows
-  the exit, with DST handled by Windows. If detection fails, choose a destination timezone
-  in Settings → Protection → Absolute and reconnect. Search the list by city or current GMT
-  offset. Turning Absolute off
-  restores the saved Windows and opted-in browser policies. Disconnecting alone keeps the
-  network and Location blocked. A separate recovery process retries restoration after an app crash;
-  power loss may require recovery on the next launch. Absolute firewall rules persist across
-  reboots: open Phi2ray and disable Absolute to restore normal access. The app's normal Quit
-  restores Windows settings and releases the block.
-
-  Absolute does not isolate desktop applications, erase cached identifiers, conceal physical
-  adapter details from local programs, or guarantee anonymity. Restart sensitive apps after
-  activation. Exit geolocation is approximate and checked periodically; rotating exits cannot
-  guarantee one timezone for every request. Loopback, DHCP, IPv6 neighbour discovery, VPN
-  transport and the app's limited encrypted DNS bootstrap remain necessary exceptions. Windows
-  location policy controls the Windows location service and supported APIs. Apps can still
-  obtain location clues through other hardware, account data or saved information.
-
-  Timezone mapping data and aliases come from Unicode CLDR 48 (`windowsZones.xml`,
-  `supplementalMetadata.xml`, `bcp47/timezone.xml`); see
-  [Unicode license](src-tauri/src/windows-time-zones.LICENSE).
-
-- **Kill switch.** Phi2ray checks the installed firewall rules while connected and rebuilds a
-  protected connection if the check fails. A crash leaves the rules in place. Restarting clears
-  the ordinary kill switch. Absolute rules persist until explicitly released.
-- **Protected reconnection.** Phi2ray withdraws the old proxy and adapter before replacing Xray.
-  Automatic ports and credentials are refreshed. Health and exit checks run through the private
-  proxy independently of split rules. Direct server tests are unavailable while Absolute is on.
+- **Kill switch.** Firewall rules, not a timer: while it's on, only the tunnel, the cores and
+  your local network (if you allow it) get out. Phi2ray checks the installed rules while
+  connected and rebuilds a protected connection if the check fails. A crash leaves the rules in
+  place; restarting clears them.
+- **Protected reconnection.** Before replacing Xray, Phi2ray withdraws the old proxy and adapter,
+  and rotates its private ports and passwords. If the server stops answering, Xray restarts
+  after 15 seconds, then less and less often, since every restart drops open connections.
 - **DNS through the tunnel**, over HTTPS, with a *Test* button to find the fastest server.
-- **Connection info** (the globe button) compares geolocation from ipapi.co, FreeIPAPI and IPQuery
-  with Cloudflare's exit report. It shows IP reputation as 100 minus the risk estimate from
-  proxycheck.io or IPQuery and lists available detection and IPv4 blocklist results. Provider
-  failures leave other results visible. Requests travel through your server while the page is in use.
+- **Absolute (Windows).** An optional strict mode in *Settings → Protection*:
+  - rejects unencrypted or unverified profiles, and requires whole-system VPN with the kill switch;
+  - suspends every direct bypass, blocks IPv6 user traffic and uses encrypted DNS through the tunnel;
+  - keeps user traffic blocked while the protected exit and its timezone are checked;
+  - applies the Windows Location block, sets the timezone to the exit's and, opted in, a Chrome
+    and Edge policy that blocks geolocation;
+  - restores the saved Windows settings when you turn it off or quit normally; a recovery
+    process retries after a crash. Its firewall rules persist across reboots until you disable it.
 
-**Day to day**
+  Absolute doesn't isolate desktop apps, erase cached identifiers, hide physical adapter details
+  or guarantee anonymity. Restart sensitive apps after turning it on. Exit geolocation is
+  approximate, and the timezone data comes from Unicode CLDR 48
+  ([license](src-tauri/src/windows-time-zones.LICENSE)).
 
-- **Split tunnel.** Let some apps or sites skip the VPN, or send only the ones you choose through it.
-- **Groups and servers.** Right-click for actions, or drag the two-line handle to reorder.
-  Starred servers stay above the others. Each group has its own delay-sort setting. Clear search
-  and choose manual order before dragging a server. Drop a text or config file to choose a group,
-  or use **Add → Links → Choose a file**, including when Windows blocks drag from Explorer into an
-  elevated app.
+### Day to day
+
+- **Drop counter**: a badge counts drops that came back by themselves; hover for the times.
+- **A real server test**: it sends a request through each server, so a server that's up but not
+  working shows as failed. Unsafe servers get a small ⚠.
+- **Connection timeout**: Automatic by default, or 5–120 seconds of required success before
+  your apps' routes open.
+- **Split tunnel**: let some apps or sites skip the VPN, or send only the ones you choose through
+  it. Apps need VPN mode; sites work in every mode.
+- **Groups and servers**: right-click for actions, drag the handle to reorder, star favourites,
+  sort a group by delay.
+- **Subscriptions** that refresh by themselves and show remaining data and days.
+- **Connection info** (the globe): geolocation from several databases, Cloudflare's exit report,
+  IP reputation and blocklists, all looked up through your server.
+- **Updates**: a quiet daily check through your server; one-click verified update on Windows.
 - The two rays on the main screen are your download and upload, moving with your real traffic.
-- A tray icon shows the state at a glance. Dark and light themes, and a full Persian interface.
+- A tray icon, dark and light themes, and a full Persian interface.
 
-**From the terminal**
+## Privacy and security
+
+- No accounts, telemetry or analytics, and no Phi2ray server. The update check talks only to
+  GitHub, and automatically only through your server. Details: [privacy policy](PRIVACY.md).
+- Saved servers are encrypted for your account (DPAPI on Windows, a keyring key on Linux).
+  Server details reach the cores through stdin and never touch the disk in plain text.
+- Local proxy ports use random numbers and passwords. Error messages and logs never include a
+  subscription link or a password.
+- Windows: the cores are unpacked into `Program Files\Phi2ray`, hash-checked and locked; the
+  elevated app ignores untrusted environment variables and DLLs next to the exe.
+- Linux: only a small helper runs as root, started through `pkexec`; the cores run under their
+  own account and every config is checked by the helper before a core starts.
+- How it all works: [docs/how-it-works.md](docs/how-it-works.md).
+
+## From the terminal
 
 Turn on *Settings → Console*, open a new terminal, and:
 
 ```bash
-phi2ray                    # where things stand
+phi2ray                    # where things stand, drops included
 phi2ray connect Germany    # by number, name or id; no name = the selected one
 phi2ray disconnect
 phi2ray servers
@@ -337,85 +361,87 @@ The packages land in `src-tauri/target/release/bundle/`.
 npm run build:exe
 ```
 
-The exe lands in `src-tauri/target/release/phi2ray.exe`.
+The exe lands in `src-tauri/target/release/phi2ray.exe`. Both builds check every core against the
+hashes pinned in `src-tauri/core` and stop if one doesn't match.
 
-Both builds check every core against the hashes pinned in `src-tauri/core`, and stop if one doesn't
-match.
+**To work on it:** `npm run dev` opens the interface in a browser with fake data and touches
+nothing on your network. `npm run tauri dev` runs the real app; for VPN mode, open the terminal
+as administrator on Windows, or install a package first on Linux so the helper is there.
 
-**To work on it:**
+**Tests:** `cargo test --manifest-path src-tauri/Cargo.toml` and
+`cargo test --manifest-path src-tauri/cli/Cargo.toml`. They change nothing on the system. GitHub
+Actions runs them on Windows and Linux for every push.
 
-```bash
-npm run dev
-```
+## Publish a release
 
-opens the interface in a browser with fake data, and touches nothing on your network.
+Releases are built only by GitHub Actions, from a version tag.
 
-```bash
-npm run tauri dev
-```
+1. **Check the version.** It must be the same in `src-tauri/tauri.conf.json`, `package.json`,
+   `package-lock.json`, `packaging/arch/PKGBUILD` and the `Cargo.toml`/`Cargo.lock` of the app,
+   `src-tauri/cli` and `src-tauri/helper`:
 
-runs the real app. For VPN mode, open the terminal as administrator on Windows, or install a
-package first on Linux so the helper is there.
+   ```bash
+   node scripts/check-release-version.mjs
+   ```
 
-## Build a GitHub release
+2. **Commit and push to `main`**, and wait until the **Linux check**, **Windows check** and
+   **Dependency audit** workflows are green.
+3. **Trial build.** In GitHub, open **Actions → Release → Run workflow** on `main`. It builds
+   every file without publishing. Its **Summary** shows the **Windows signing** status.
+4. **Choose signing.** For a verified Windows publisher, set up SignPath as described in
+   [Code signing](CODE_SIGNING.md). To release an unsigned exe instead, add the repository variable
+   `ALLOW_UNSIGNED_WINDOWS_RELEASE` = `true` (**Settings → Secrets and variables → Actions →
+   Variables**). Complete SignPath settings take precedence.
+5. **Tag the release** from that same commit:
 
-Commit and push the final changes to `main`. In GitHub, select **Actions → Release → Run
-workflow**, choose `main`, then open the run's **Summary**. The **Windows signing** summary
-shows which signing settings are present for a tagged run. The trial produces an unsigned
-Windows executable and Linux build artifacts and skips `publish`.
+   ```bash
+   git tag -a v0.2.4 -m "Phi2ray 0.2.4"
+   git push origin refs/tags/v0.2.4
+   ```
 
-For a verified Windows publisher, configure SignPath as described in [Code
-signing](CODE_SIGNING.md) before pushing the tag. To release an unsigned Windows executable
-instead, use **Settings → Secrets and variables → Actions → Variables → New repository
-variable** and set `ALLOW_UNSIGNED_WINDOWS_RELEASE` to `true`. SignPath settings take
-precedence and must be complete when present.
+6. **Publish.** When the tagged run succeeds, open **Releases**, review the draft (the Windows
+   exe, DEB, RPM, AppImage, Arch package and their SHA-256 checksums) and select **Publish
+   release**. If SignPath is configured, approve its signing request during the Windows job.
 
-Run these commands from the final commit on `main` after the trial build succeeds.
+Keep the Windows file name `Phi2ray-<version>-windows-x64.exe`: the in-app updater looks for
+exactly that asset and its GitHub digest.
 
-```bash
-node scripts/check-release-version.mjs
-git tag -a v0.2.4 -m "Phi2ray 0.2.4"
-git push origin refs/tags/v0.2.4
-```
-
-If a failed run already used the tag and no release was published, check which tag object and
-commit the remote currently points to with `git ls-remote origin "refs/tags/v0.2.4*"`. From
-the corrected commit, recreate the local tag with `git tag -fa v0.2.4 -m "Phi2ray 0.2.4"`.
-Push the ref with `git push --force-with-lease=refs/tags/v0.2.4:OLD_TAG_OBJECT origin refs/tags/v0.2.4`,
-replacing `OLD_TAG_OBJECT` with the hash from the row without `^{}`. Re-running the old
-workflow would build the old commit.
-
-After the tagged run succeeds, open **Releases**, review the draft and its files and select
-**Publish release**. If SignPath is configured, approve its request during the Windows job.
-The draft includes the Windows executable, DEB, RPM, AppImage, Arch package and their SHA-256
-checksums. Arch packaging verifies the SHA-256 of the Debian package from the same run.
+If a failed run already used the tag and nothing was published, check what the remote tag points
+to with `git ls-remote origin "refs/tags/v0.2.4*"`. From the corrected commit, recreate the tag
+with `git tag -fa v0.2.4 -m "Phi2ray 0.2.4"` and push it with
+`git push --force-with-lease=refs/tags/v0.2.4:OLD_TAG_OBJECT origin refs/tags/v0.2.4`, replacing
+`OLD_TAG_OBJECT` with the hash from the row without `^{}`. Re-running the old workflow would build
+the old commit.
 
 ## Verify the release files
 
 Releases are built by GitHub Actions straight from the tagged commit
-([workflow](.github/workflows/release.yml)), never on my own computer, and only if the dependency
-audits pass and every core matches its pinned hash. Compare a file's SHA-256 with the one in the
-release notes or verify its build attestation.
+([workflow](.github/workflows/release.yml)), only if the dependency audits pass and every core
+matches its pinned hash. Compare a file's SHA-256 with the one in the release notes, or verify its
+build attestation:
 
 ```bash
 gh attestation verify <file> -R Phoenix15049/Phi2ray
 ```
 
 For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.4-windows-x64.exe`
-in PowerShell. Check for `Valid` and compare the certificate's subject with the expected publisher.
+in PowerShell, check for `Valid`, and compare the certificate's subject with the expected publisher.
 
 ## Things people ask
 
 **Google thinks I'm in Iran, but every other site shows the server's country.**
-Check the location source at the bottom of the results. **From your device** can come from
+Check the location source at the bottom of Google's results. **From your device** can come from
 browser permission or a recent location cookie. **From your internet address** can reflect
-Google's country estimate for the exit IP. Compare the browser's public IP with **Connection
-info** using VPN mode and split tunnelling off. Connection info itself measures through the
-app's private proxy. [Google's location help](https://support.google.com/websearch/answer/179386)
+Google's own estimate for the exit IP. Compare the browser's public IP with **Connection info**
+using VPN mode and split tunnelling off.
 
 **It says connected, but nothing loads.**
-The button turns orange and says "No internet". Set the log level to *Info* in Settings, reconnect,
-and open Logs. The reason is usually right there.
+The button turns orange and says "No internet". Set the log level to *Info* in Settings,
+reconnect, and open Logs. The reason is usually right there.
+
+**What does the small badge next to the clock mean?**
+The connection dropped and came back by itself that many times since you connected. Hover it to
+see when.
 
 **Split tunnelling for apps does nothing in System proxy mode.**
 That's expected. Only VPN mode can see which app a connection comes from. Sites work in every mode.
@@ -423,22 +449,26 @@ That's expected. Only VPN mode can see which app a connection comes from. Sites 
 **Some VLESS configs without TLS won't connect.**
 Newer Xray versions refuse unencrypted VLESS unless the server is on a private network.
 
+**My Clash subscription imports only some servers.**
+The import lists each skipped entry with the reason, such as port hopping, a plugin or an
+unverified certificate. Everything else in the file (groups, rules, DNS) is ignored on purpose.
+
 **Linux: it never asks for my password and VPN mode fails.**
 The system needs a polkit agent to ask. Desktops like GNOME, KDE, Cinnamon and Xfce have one. On a
 bare window manager, start one yourself, such as `lxpolkit`.
 
 **Linux: I can't see the tray icon.**
-GNOME hides tray icons unless you add the AppIndicator extension, which Ubuntu has by default. That's
-why *Minimize to tray* starts off on Linux.
+GNOME hides tray icons unless you add the AppIndicator extension, which Ubuntu has by default.
+That's why *Minimize to tray* starts off on Linux.
 
 **Linux: System proxy mode says my desktop isn't supported.**
 It works on GNOME, KDE and desktops built on their settings. Use VPN mode elsewhere.
 
 ## More
 
-- [How Phi2ray works](docs/how-it-works.md): the kill switch, the Linux helper and everything else
-  under the hood, and what doesn't go through the tunnel.
-- [Privacy policy](PRIVACY.md). There's no telemetry, no analytics and no update check.
+- [How Phi2ray works](docs/how-it-works.md): the kill switch, the Linux helper, updates and what
+  doesn't go through the tunnel.
+- [Privacy policy](PRIVACY.md).
 - [Code signing policy](CODE_SIGNING.md), which also explains how to remove Phi2ray.
 
 ## Thanks

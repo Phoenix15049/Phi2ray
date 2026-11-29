@@ -34,4 +34,5 @@ export const DEFAULT_SETTINGS: Settings = {
   // `cfg!(windows)` in Rust: some Linux desktops show no tray icons, and a hidden window would seem lost there.
   minimizeToTray: /windows/i.test(navigator.userAgent),
   console: false,
+  updateCheck: true,
 };

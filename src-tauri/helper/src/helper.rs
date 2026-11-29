@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::protocol::{
-    check_tun_config, listener_pids, nft_rules, ports_state, Command, Core, Message, Outcome, Ports, Request, CORE_USER,
+    check_tun_config, check_xray_config, listener_pids, needs_process_lookup, nft_rules, ports_state, Command, Core, Message,
+    Outcome, Ports, Request, CORE_USER,
     KILL_SWITCH_FLAG, MAX_REQUEST, NFT_REMOVE, VERSION,
 };
 
@@ -28,9 +29,12 @@ const CAP_NET_BIND_SERVICE: u32 = 10;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_NET_RAW: u32 = 13;
 const CAP_SYS_PTRACE: u32 = 19;
-/// What sing-box needs, the same list as its own systemd unit: the adapter and routes, and
-/// (ptrace, read-search) seeing which program a connection belongs to, for split tunnelling.
-const TUN_CAPS: [u32; 5] = [CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH];
+/// What sing-box needs for the adapter and its routes.
+const TUN_CAPS: [u32; 3] = [CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE];
+/// The full list of sing-box's own systemd unit: also ptrace and read-search, to see which
+/// program a connection belongs to. Together they come close to root, so only a config that
+/// splits by program gets them.
+const TUN_CAPS_WITH_PROCESSES: [u32; 5] = [CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH];
 
 #[derive(Clone, Copy)]
 struct Account {
@@ -190,7 +194,7 @@ impl Helper {
             Command::StartXray { config, ports } => {
                 let old = self.running.lock().unwrap().xray.take();
                 stop(old);
-                match self.xray(&config, "xray") {
+                match self.xray(&config, &ports, "xray") {
                     Ok(child) => {
                         let pid = child.id();
                         self.running.lock().unwrap().xray = Some(child);
@@ -241,7 +245,7 @@ impl Helper {
                 stop(child);
                 self.reply(id, Outcome::Done);
             }
-            Command::StartTest { config, port } => match self.xray(&config, "") {
+            Command::StartTest { config, port } => match self.xray(&config, &[port], "") {
                 Ok(child) => {
                     let (pid, test) = (child.id(), self.next_test.fetch_add(1, Ordering::SeqCst));
                     self.running.lock().unwrap().tests.insert(test, child);
@@ -283,18 +287,25 @@ impl Helper {
         }
     }
 
-    fn xray(self: &Arc<Self>, config: &str, tag: &'static str) -> Result<Child, String> {
+    // Each core gets the config exactly as checked: re-encoded from the parsed value, never the
+    // text that came in. A JSON parser that read a duplicated key differently (serde keeps the
+    // last one, Go merges objects) would otherwise run something the check never saw.
+
+    fn xray(self: &Arc<Self>, config: &str, ports: &[u16], tag: &'static str) -> Result<Child, String> {
+        let parsed = serde_json::from_str(config).map_err(|_| "Unreadable xray config.")?;
+        check_xray_config(&parsed, ports).map_err(|e| format!("refused xray config: {e}"))?;
         let mut process = Process::new(self.cores.join("xray"));
         process.env_clear().args(["run", "-format", "json", "-c", "stdin:"]).env("XRAY_LOCATION_ASSET", &self.cores);
-        self.launch(process, config, tag, &[])
+        self.launch(process, &parsed.to_string(), tag, &[])
     }
 
     fn tun(self: &Arc<Self>, config: &str) -> Result<Child, String> {
         let parsed = serde_json::from_str(config).map_err(|e| format!("unreadable VPN config: {e}"))?;
         check_tun_config(&parsed, self.account.uid).map_err(|e| format!("refused VPN config: {e}"))?;
+        let caps: &'static [u32] = if needs_process_lookup(&parsed) { &TUN_CAPS_WITH_PROCESSES } else { &TUN_CAPS };
         let mut process = Process::new(self.cores.join("sing-box"));
         process.env_clear().args(["run", "-c", "stdin", "--disable-color", "-D", WORK_DIR]);
-        self.launch(process, config, "tun", &TUN_CAPS)
+        self.launch(process, &parsed.to_string(), "tun", caps)
     }
 
     fn bridge(self: &Arc<Self>, config: &str, port: u16, test: bool) -> Result<Child, String> {
@@ -302,7 +313,7 @@ impl Helper {
         crate::protocol::check_bridge(&parsed, port)?;
         let mut process = Process::new(self.cores.join("sing-box"));
         process.env_clear().args(["run", "-c", "stdin", "--disable-color", "-D", WORK_DIR]);
-        self.launch(process, config, if test { "" } else { "sing-box bridge" }, &[])
+        self.launch(process, &parsed.to_string(), if test { "" } else { "sing-box bridge" }, &[])
     }
 
     fn verify_listeners(&self, id: u64, pid: Option<u32>, ports: &[u16]) {

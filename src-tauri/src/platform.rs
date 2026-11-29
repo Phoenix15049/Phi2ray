@@ -322,6 +322,130 @@ mod imp;
 
 pub use imp::*;
 
+// The elevated app gets its environment from the user's profile (`HKCU\Environment`), which any
+// program running as the user can change without admin rights. Variables read by WebView2,
+// .NET, Go or Xray could then make an elevated process load the attacker's code or config.
+// Release builds drop them before anything else runs, and every program Phi2ray starts gets a
+// fixed, minimal environment instead of the inherited one.
+
+/// Prefixes of variables that change how WebView2, .NET, Go or the cores behave.
+#[cfg(windows)]
+#[cfg_attr(debug_assertions, allow(dead_code))]
+const UNTRUSTED_PREFIXES: [&str; 9] =
+    ["WEBVIEW2_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "XRAY_", "V2RAY_", "GO", "SING_BOX"];
+
+/// Removes the variables above from this process. Call first thing, while only one thread runs.
+#[cfg(windows)]
+#[cfg_attr(debug_assertions, allow(dead_code))]
+pub fn drop_untrusted_environment() {
+    let untrusted: Vec<_> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let name = name.to_string_lossy().to_ascii_uppercase();
+            UNTRUSTED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    for name in untrusted {
+        std::env::remove_var(name);
+    }
+}
+
+/// Where started programs keep temporary files: Phi2ray's own protected folder once known.
+#[cfg(windows)]
+static CHILD_TEMP: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn set_child_temp(dir: std::path::PathBuf) {
+    let _ = CHILD_TEMP.set(dir);
+}
+
+/// Replaces the inherited environment of a program Phi2ray starts with the few system
+/// variables Windows programs rely on. The program's own settings come from its arguments,
+/// its stdin and variables the caller sets afterwards.
+#[cfg(windows)]
+pub fn clean_child_environment(cmd: &mut std::process::Command) {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = vec![0u16; 1024];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
+        as usize;
+    cmd.env_clear();
+    if n == 0 || n >= buffer.len() {
+        return;
+    }
+    let windows = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+    let system = windows.join("System32");
+    let drive: String = windows.to_string_lossy().chars().take(2).collect();
+    let temp = CHILD_TEMP.get().cloned().unwrap_or_else(|| windows.join("Temp"));
+    let mut path = std::ffi::OsString::from(system.as_os_str());
+    path.push(";");
+    path.push(windows.as_os_str());
+    cmd.env("SystemRoot", &windows)
+        .env("windir", &windows)
+        .env("SystemDrive", drive)
+        .env("PATH", path)
+        .env("TEMP", &temp)
+        .env("TMP", &temp);
+}
+
+/// The running exe, held open without delete sharing. The portable exe usually sits in a folder
+/// the user's programs can write to, and a running exe can't be overwritten there but can be
+/// renamed and replaced. While this handle is open it can't be renamed either, so the elevated
+/// app only ever starts (the Absolute recovery guard) or records (`phi2ray start`) its own file.
+#[cfg(windows)]
+static OWN_EXE: std::sync::Mutex<Option<(std::path::PathBuf, std::fs::File)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub fn lock_own_exe() -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    let path = std::env::current_exe().map_err(|e| format!("Cannot find Phi2ray's own file: {e}"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .map_err(|e| format!("Cannot protect {}: {e}", path.display()))?;
+    *OWN_EXE.lock().unwrap() = Some((path, file));
+    Ok(())
+}
+
+/// Lets go of the exe, for an update that replaces it.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "embed-cores"), allow(dead_code))]
+pub fn unlock_own_exe() {
+    OWN_EXE.lock().unwrap().take();
+}
+
+/// The locked exe's path; nothing else may be started as Phi2ray itself.
+#[cfg(windows)]
+pub fn own_exe() -> Result<std::path::PathBuf, String> {
+    OWN_EXE.lock().unwrap().as_ref().map(|(path, _)| path.clone())
+        .ok_or_else(|| "Phi2ray's own file isn't protected. Restart Phi2ray.".into())
+}
+
+/// SHA-256 of the locked exe, read through the same handle that keeps it from changing.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "embed-cores"), allow(dead_code))]
+pub fn own_exe_sha256() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    let mut locked = OWN_EXE.lock().unwrap();
+    let (_, file) = locked.as_mut()?;
+    file.rewind().ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut buffer).ok()? {
+            0 => break,
+            n => hasher.update(&buffer[..n]),
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// On Linux the app runs as the user, so the environment is no privilege boundary.
+#[cfg(not(windows))]
+pub fn clean_child_environment(_cmd: &mut std::process::Command) {}
+
 /// Phi2ray runs as administrator but keeps its data in the user's own folder. If that folder
 /// or the file were a link (symlink or junction), a write could land in a place the user
 /// can't normally touch. Writing is refused in that case.
@@ -357,6 +481,51 @@ mod tests {
         let owners = super::listener_pids(&[port, 1]).unwrap();
         assert_eq!(owners[0], vec![std::process::id()]);
         assert!(owners[1].is_empty());
+    }
+
+    #[test]
+    fn started_programs_get_only_the_system_environment() {
+        use std::os::windows::process::CommandExt;
+        // Variables the user can set for every program, standing in for an attacker's.
+        let mut cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
+        cmd.args(["/d", "/c", "set"]).env("XRAY_LOCATION_CONFDIR", r"C:\x").env("COR_PROFILER_PATH", r"C:\x.dll")
+            .creation_flags(crate::xray::CREATE_NO_WINDOW);
+        super::clean_child_environment(&mut cmd);
+        let out = String::from_utf8_lossy(&cmd.output().unwrap().stdout).to_ascii_uppercase();
+        let names: Vec<&str> = out.lines().filter_map(|line| line.split_once('=').map(|(name, _)| name)).collect();
+        for expected in ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "TEMP", "TMP"] {
+            assert!(names.contains(&expected), "{expected} missing from {names:?}");
+        }
+        assert!(!out.contains("XRAY_") && !out.contains("COR_PROFILER") && !out.contains("USERPROFILE"), "{out}");
+    }
+
+    #[test]
+    fn the_locked_exe_cannot_be_renamed() {
+        // The test binary stands in for Phi2ray.exe; a copy keeps the real one untouched.
+        let dir = std::env::temp_dir().join(format!("phi2ray-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("app.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&copy).unwrap();
+            assert!(std::fs::rename(&copy, dir.join("moved.exe")).is_err(), "a locked exe was renamed");
+            assert!(std::fs::OpenOptions::new().write(true).open(&copy).is_err(), "a locked exe was opened for writing");
+            assert!(std::fs::OpenOptions::new().read(true).open(&copy).is_ok(), "others can still read and start it");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn untrusted_variables_are_dropped_from_this_process() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--remote-debugging-port=9222");
+        std::env::set_var("Xray_Location_Confdir", r"C:\x");
+        std::env::set_var("PHI2RAY_KEEP_ME", "1");
+        super::drop_untrusted_environment();
+        assert!(std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none());
+        assert!(std::env::var_os("Xray_Location_Confdir").is_none());
+        assert_eq!(std::env::var("PHI2RAY_KEEP_ME").as_deref(), Ok("1"));
+        std::env::remove_var("PHI2RAY_KEEP_ME");
     }
 
     #[test]

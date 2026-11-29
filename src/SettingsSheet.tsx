@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { About, api, Mode, Settings, Status } from "./api";
+import { About, api, Mode, Settings, Status, UpdateInfo } from "./api";
 import { StringKey, T, useT } from "./i18n";
 import { Icon, revealInStrip, Segmented, Sheet, Switch } from "./ui";
 import windowsTimeZones from "../src-tauri/src/windows-time-zones.json";
@@ -33,6 +33,8 @@ type Props = {
   settings: Settings;
   status: Status;
   about: About | null;
+  update: UpdateInfo | null;
+  onUpdateFound: (info: UpdateInfo) => void;
   busy: boolean;
   needsReconnect: boolean;
   covered: boolean;
@@ -429,6 +431,12 @@ export function SettingsSheet(p: Props) {
           <dt>{t("administrator")}</dt>
           <dd className={p.status.elevated ? "ok" : ""}>{p.status.elevated ? t("yes") : t("no")}</dd>
         </dl>
+        <UpdatePanel
+          update={p.update}
+          auto={s.updateCheck}
+          onAuto={(updateCheck) => p.onChange({ updateCheck })}
+          onFound={p.onUpdateFound}
+        />
         {p.about && (
           <p className="hint selectable">
             {t("coresFolder")}: <span className="ltr">{p.about.coreDir}</span>
@@ -542,6 +550,70 @@ function Section(props: { id: StringKey; hint?: string; children: ReactNode }) {
       {props.hint && <p className="section-hint">{props.hint}</p>}
       {props.children}
     </section>
+  );
+}
+
+/** The update check: automatic (through the connection) or by hand, and the update itself. */
+function UpdatePanel(props: { update: UpdateInfo | null; auto: boolean; onAuto: (on: boolean) => void; onFound: (info: UpdateInfo) => void }) {
+  const t = useT();
+  const [state, setState] = useState<"idle" | "checking" | "installing">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const info = props.update;
+  const check = () => {
+    setState("checking");
+    setError(null);
+    api.checkUpdate()
+      .then(props.onFound)
+      .catch((e) => setError(String(e)))
+      .finally(() => setState("idle"));
+  };
+  const install = () => {
+    setState("installing");
+    setError(null);
+    // On success Phi2ray exits and the new version starts; nothing comes back here.
+    api.installUpdate().catch((e) => {
+      setError(String(e));
+      setState("idle");
+      setConfirm(false);
+    });
+  };
+  const status = state === "checking" ? t("updateChecking")
+    : state === "installing" ? t("updateInstalling")
+    : info?.newer ? t("updateAvailable", { v: info.latest })
+    : info ? t("updateLatest", { v: info.current })
+    : t("updateNotChecked");
+  return (
+    <Group>
+      <Row icon={Icon.refresh()} title={t("updateAuto")} hint={t("updateAutoHint")}>
+        <Switch checked={props.auto} onChange={props.onAuto} label={t("updateAuto")} />
+      </Row>
+      <div className="row-setting update-row" aria-live="polite">
+        <span className="row-icon">{Icon.info()}</span>
+        <div className="row-text">
+          <strong className={info?.newer ? "update-new" : ""}>{status}</strong>
+          {error ? <span className="update-error">{error}</span> : info?.newer && !info.installable ? <span>{t("updateManualHint")}</span> : null}
+          {confirm && <span>{t("updateConfirmHint")}</span>}
+        </div>
+        <div className="row-control update-actions">
+          {info?.newer && info.installable && !confirm && (
+            <button className="btn small primary" onClick={() => setConfirm(true)} disabled={state !== "idle"}>{t("updateInstall")}</button>
+          )}
+          {confirm && (
+            <>
+              <button className="btn small primary" onClick={install} disabled={state !== "idle"}>{t("updateRestart")}</button>
+              <button className="btn small" onClick={() => setConfirm(false)} disabled={state !== "idle"}>{t("cancel")}</button>
+            </>
+          )}
+          {info?.newer && !info.installable && (
+            <button className="btn small primary" onClick={() => api.openLink("releases").catch(() => {})}>{t("updateOpenPage")}</button>
+          )}
+          {!confirm && (
+            <button className="btn small" onClick={check} disabled={state !== "idle"}>{t("updateCheckNow")}</button>
+          )}
+        </div>
+      </div>
+    </Group>
   );
 }
 

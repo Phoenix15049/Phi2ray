@@ -109,6 +109,8 @@ pub struct Settings {
 
     /// The `phi2ray` console command: on PATH, and the running app takes its commands.
     pub console: bool,
+    /// Look for a new release once a day, only while connected and through the connection.
+    pub update_check: bool,
 }
 
 impl Default for Settings {
@@ -146,6 +148,7 @@ impl Default for Settings {
             // Some Linux desktops show no tray icons, and a hidden window would seem lost there.
             minimize_to_tray: cfg!(windows),
             console: false,
+            update_check: true,
         }
     }
 }

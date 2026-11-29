@@ -30,6 +30,7 @@ mod store;
 mod subscription;
 mod tray;
 mod tun;
+mod update;
 mod xray;
 mod zip_import;
 
@@ -78,6 +79,8 @@ pub(crate) struct AppState {
     absolute: Mutex<absolute::Status>,
     absolute_guard: Mutex<Option<std::process::Child>>,
     delay_testing: AtomicBool,
+    /// The newest release found by the last update check.
+    update: Mutex<Option<update::Found>>,
     store: Mutex<Store>,
     core: Mutex<Core>,
     link: Mutex<Option<Link>>,
@@ -802,12 +805,93 @@ fn http_url(state: State<AppState>) -> Result<String, String> {
 }
 
 /// The only pages the window may open: a fixed list, so the WebView can't open arbitrary URLs.
-const LINKS: [(&str, &str); 2] = [("github", "https://github.com/Phoenix15049"), ("site", "https://inosila.com/")];
+const LINKS: [(&str, &str); 3] =
+    [("github", "https://github.com/Phoenix15049"), ("site", "https://inosila.com/"), ("releases", update::RELEASES_PAGE)];
 
 #[tauri::command]
 async fn open_link(name: String) -> Result<(), String> {
     let url = LINKS.iter().find(|(n, _)| *n == name).map(|(_, url)| *url).ok_or("Unknown link.")?;
     platform::open_url(url)
+}
+
+// ---------- Updates ----------
+
+/// Checks GitHub now: through the connection when there is one, otherwise directly, since the
+/// user asked for it.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<update::UpdateInfo, String> {
+    let version = app.package_info().version.to_string();
+    let found = with_connection_route(app.clone(), move |proxy| async move {
+        update::check(proxy.as_ref(), &version).await
+    }).await?;
+    *app.state::<AppState>().update.lock().unwrap() = Some(found.clone());
+    Ok(found.info)
+}
+
+/// Downloads and verifies the release found by the last check, puts it in place of this exe,
+/// starts it and exits. Windows single-file builds only.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    #[cfg(all(windows, feature = "embed-cores"))]
+    {
+        static INSTALLING: Semaphore = Semaphore::const_new(1);
+        let _one = INSTALLING.try_acquire().map_err(|_| "The update is already being installed.")?;
+        let found = app.state::<AppState>().update.lock().unwrap().clone()
+            .filter(|found| found.info.installable).ok_or("Check for updates first.")?;
+        let asset = found.asset.ok_or("This release has no verifiable Windows file.")?;
+        let version = found.info.latest;
+        let (download_asset, download_version) = (asset.clone(), version.clone());
+        let path = with_connection_route(app.clone(), move |proxy| async move {
+            update::install::download(&download_asset, &download_version, proxy.as_ref()).await
+        }).await?;
+        blocking(app, move |app, state| {
+            update::install::verify(&path, &version)?;
+            // The new exe waits for this one to exit before it starts anything.
+            update::install::replace_and_start(&path, &asset.sha256)?;
+            connection::log(state, format!("[app] Updating to Phi2ray {version}"));
+            if let Err(e) = connection::shutdown(state) {
+                connection::log(state, format!("[app] {e}"));
+            }
+            app.exit(0);
+            Ok(())
+        }).await?
+    }
+    #[cfg(not(all(windows, feature = "embed-cores")))]
+    {
+        let _ = app;
+        Err("Install updates with your package manager or from the release page.".into())
+    }
+}
+
+/// Checks for a new release at most once a day, only while connected and only through the
+/// connection, so GitHub never sees the user's own address. Off with the setting.
+async fn update_checker(app: AppHandle) {
+    const DAY_MS: u64 = 24 * 3600 * 1000;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let version = app.package_info().version.to_string();
+    let mut last_check: Option<u64> = None;
+    let mut announced: Option<String> = None;
+    loop {
+        let state = app.state::<AppState>();
+        let enabled = state.store.lock().unwrap().settings.update_check;
+        let due = last_check.is_none_or(|at| now_ms().saturating_sub(at) >= DAY_MS);
+        if let Some(proxy) = connection::internal_proxy(&state).filter(|_| enabled && due) {
+            match update::check(Some(&proxy), &version).await {
+                Ok(found) => {
+                    last_check = Some(now_ms());
+                    let info = found.info.clone();
+                    *state.update.lock().unwrap() = Some(found);
+                    if info.newer && announced.as_deref() != Some(info.latest.as_str()) {
+                        connection::log(&state, format!("[app] Phi2ray {} is available", info.latest));
+                        announced = Some(info.latest.clone());
+                        let _ = app.emit("update-available", info);
+                    }
+                }
+                Err(e) => connection::log(&state, format!("[app] Update check failed: {e}")),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+    }
 }
 
 /// Only on request: it asks several outside services, so it never runs on its own.
@@ -1039,9 +1123,30 @@ fn find_core_dir(app: &AppHandle) -> PathBuf {
     candidates.into_iter().find(|d| d.join(XRAY_EXE).exists()).unwrap_or(fallback)
 }
 
+/// Runs before anything else on Windows, while this is the only thread. Release builds run
+/// elevated, often from Downloads, so they trust neither the inherited environment nor DLLs
+/// next to the exe; see `platform::drop_untrusted_environment` and `platform::lock_own_exe`.
+#[cfg(windows)]
+fn harden_windows_process() -> Result<(), String> {
+    #[cfg(not(debug_assertions))]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        // Libraries loaded by name at run time come from System32 only. The link flag in
+        // build.rs covers the exe's own imports; this covers later LoadLibrary calls.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        platform::drop_untrusted_environment();
+    }
+    platform::lock_own_exe()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let exe_lock = harden_windows_process();
     if absolute::watchdog_entry() { return; }
+    // A freshly updated exe first waits for the old one to finish exiting.
+    #[cfg(windows)]
+    update::after_update();
     // WebKitGTK draws an empty window with NVIDIA's driver unless this is off.
     #[cfg(not(windows))]
     if Path::new("/proc/driver/nvidia").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
@@ -1055,7 +1160,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_window(app)));
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let data = app.path().app_data_dir()?;
             let paths = Paths {
                 store: data.join("store.bin"),
@@ -1103,6 +1208,13 @@ pub fn run() {
             if let Some(e) = &core_error {
                 logs.lock().unwrap().push(format!("[app] {e}"));
             }
+            #[cfg(windows)]
+            {
+                platform::set_child_temp(paths.work.clone());
+                if let Err(e) = &exe_lock {
+                    logs.lock().unwrap().push(format!("[app] {e}"));
+                }
+            }
             // Recover only from the current data directory.
             if let Err(e) = proxy::restore(&paths.proxy_marker) {
                 logs.lock().unwrap().push(format!("[app] {e}"));
@@ -1131,6 +1243,7 @@ pub fn run() {
             app.manage(AppState {
                 absolute_guard: Mutex::new(None),
                 delay_testing: AtomicBool::new(false),
+                update: Mutex::new(None),
                 absolute: Mutex::new(absolute::Status {phase: if recovery_error.is_some() {"error"} else if absolute_enabled {"armed"} else {"off"}.into(), error: recovery_error, ..Default::default()}),
                 store: Mutex::new(store),
                 core: Mutex::new(Core::new(logs.clone())),
@@ -1145,6 +1258,9 @@ pub fn run() {
                 paths,
             });
             tauri::async_runtime::spawn(subscription_updater(app.handle().clone()));
+            tauri::async_runtime::spawn(update_checker(app.handle().clone()));
+            #[cfg(all(windows, feature = "embed-cores"))]
+            update::install::clean();
             let settings = app.state::<AppState>().store.lock().unwrap().settings.clone();
             if settings.absolute_mode {
                 let state = app.state::<AppState>();
@@ -1208,6 +1324,8 @@ pub fn run() {
             about,
             relaunch_as_admin,
             ping_dns,
+            check_update,
+            install_update,
             quit_app,
             hide_window,
             minimize_window,

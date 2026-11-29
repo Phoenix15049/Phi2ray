@@ -55,13 +55,15 @@ pub fn build(t: &TunInput) -> Result<Value, String> {
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "port": 53, "action": "hijack-dns" }),
+    ];
+    // The Linux helper gives both cores an exclusive UID, which auto_route already excludes, so
+    // sing-box needs no rule that looks up programs (and no rights to do so) unless the split
+    // tunnel lists apps. Windows still needs an OS route for the server to avoid feeding Xray
+    // into its own tunnel.
+    if t.core_uid.is_none() {
         // Second line of defence against loops: xray's own traffic always leaves directly.
         // Matched by full path, so another program named xray.exe stays in the tunnel.
-        xray_rule(t.xray_exe),
-    ];
-    // The Linux helper gives both cores an exclusive UID, which auto_route already excludes.
-    // Windows still needs an OS route for the server to avoid feeding Xray into its own tunnel.
-    if t.core_uid.is_none() {
+        route_rules.push(xray_rule(t.xray_exe));
         route_rules.push(json!({ "ip_cidr": [server_cidr], "outbound": "direct" }));
     }
     let mut dns_rules = Vec::new();
@@ -295,6 +297,15 @@ mod tests {
         assert!(c["route"]["rules"].as_array().unwrap().iter().all(|rule| rule["ip_cidr"][0] != "203.0.113.7/32"));
         assert_eq!(c["dns"]["servers"][2], json!({ "type": "udp", "tag": "local", "server": "192.168.1.1" }));
         check_tun_config(&c, 990).unwrap();
+        // Without app rules sing-box runs without the rights to look up programs.
+        assert!(!crate::helper_protocol::needs_process_lookup(&c));
+        let apps = Settings {
+            split: SplitTunnel { enabled: true, mode: SplitMode::Exclude, apps: vec!["firefox".into()], sites: vec![] },
+            ..Settings::default()
+        };
+        assert!(crate::helper_protocol::needs_process_lookup(&linux(&apps)));
+        // The Windows config still keeps xray out by its path.
+        assert!(crate::helper_protocol::needs_process_lookup(&build(&input(&plain)).unwrap()));
 
         let split = SplitTunnel { enabled: true, mode: SplitMode::Exclude, apps: vec!["firefox".into()], sites: vec!["a.com".into(), "1.2.3.4".into()] };
         for mode in [SplitMode::Exclude, SplitMode::Include] {

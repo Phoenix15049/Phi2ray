@@ -61,7 +61,7 @@ fn read(bytes: &[u8]) -> Result<Preview, String> {
             preview.warn(number, &format!("{format} container. Ask for a standard profile or subscription export."));
             continue;
         }
-        if !matches!(extension.as_str(), "" | "conf" | "json" | "links" | "npv" | "npvo" | "npvs" | "ovpn" | "txt" | "url" | "wg") {
+        if !matches!(extension.as_str(), "" | "conf" | "json" | "links" | "npv" | "npvo" | "npvs" | "ovpn" | "txt" | "url" | "wg" | "yaml" | "yml") {
             preview.warn(number, "this file format is unsupported inside ZIP.");
             continue;
         }

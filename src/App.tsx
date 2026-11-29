@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { About, ADMIN_REQUIRED, api, DEFAULT_GROUP, DelayResult, Group, LibraryKind, Mode, onEvent, Profile, Settings, Status } from "./api";
+import { About, ADMIN_REQUIRED, api, DEFAULT_GROUP, DelayResult, Group, LibraryKind, Mode, onEvent, Profile, Settings, Status, UpdateInfo } from "./api";
 import logo from "./assets/logo.svg";
 import { useDeck } from "./deck";
 import { DEFAULT_SETTINGS } from "./defaults";
@@ -16,6 +16,7 @@ import {
   countryName,
   Delay,
   formatBytes,
+  DropBadge,
   formatDuration,
   formatSpeed,
   Icon,
@@ -59,6 +60,7 @@ const LIVE_SETTINGS: (keyof Settings)[] = [
   "minimizeToTray",
   "logLines",
   "console",
+  "updateCheck",
 ];
 
 /** `inert` takes hidden parts of the stage and deck out of the tab order. */
@@ -119,6 +121,7 @@ export default function App() {
   // `next` numbers the line after the last one held, so each line keeps a stable key.
   const [logs, setLogs] = useState<{ lines: string[]; next: number }>({ lines: [], next: 0 });
   const [about, setAbout] = useState<About | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
   const pendingRef = useRef(pending);
@@ -144,6 +147,12 @@ export default function App() {
     root.dir = settings.language === "fa" ? "rtl" : "ltr";
     root.dataset.theme = settings.theme;
   }, [settings.language, settings.theme]);
+
+  // Absolute gives the whole app its own palette while it is on (see styles.css).
+  useEffect(() => {
+    if (settings.absoluteMode) document.documentElement.dataset.absolute = "";
+    else delete document.documentElement.dataset.absolute;
+  }, [settings.absoluteMode]);
 
   const toast = useCallback((kind: Toast["kind"], text: string) => {
     const id = Date.now() + Math.random();
@@ -241,6 +250,10 @@ export default function App() {
       }),
       onEvent<string>("connect-error", handleConnectError),
       onEvent("close-requested", () => setSheet("quit")),
+      onEvent<UpdateInfo>("update-available", (info) => {
+        setUpdate(info);
+        toast("info", tRef.current("updateToast", { v: info.latest }));
+      }),
     ];
     return () => offs.forEach((off) => off.then((f) => f()));
   }, [reload, refreshStatus, connect, toast, handleConnectError]);
@@ -760,7 +773,9 @@ export default function App() {
             <button className="icon-btn" onClick={() => setSheet("logs")} aria-label={t("logs")} title={t("logs")}>
               {Icon.terminal()}
             </button>
-            <button className="icon-btn" onClick={() => setSheet("settings")} aria-label={t("settings")} title={t("settings")}>
+            <button className="icon-btn settings-tool" data-update={update?.newer || undefined} onClick={() => setSheet("settings")}
+              aria-label={update?.newer ? `${t("settings")} · ${t("updateAvailable", { v: update.latest })}` : t("settings")}
+              title={update?.newer ? t("updateAvailable", { v: update.latest }) : t("settings")}>
               {Icon.settings()}
             </button>
             <span className="title-gap" aria-hidden="true" />
@@ -812,6 +827,9 @@ export default function App() {
                 </span>
               )}
               {live && session && <span className="clock ltr">{formatDuration(now - session.startedAt)}</span>}
+              {live && session && session.outageCount > 0 && (
+                <DropBadge outages={session.outages} count={session.outageCount} lang={settings.language} />
+              )}
             </div>
           </div>
 
@@ -1152,6 +1170,8 @@ export default function App() {
             settings={settings}
             status={status}
             about={about}
+            update={update}
+            onUpdateFound={setUpdate}
             busy={busy}
             needsReconnect={needsReconnect && live}
             covered={sheet === "split" || sheet === "settings-absolute"}

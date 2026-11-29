@@ -85,6 +85,21 @@ export type Settings = {
   minimizeToTray: boolean;
   /** The `phi2ray` console command. */
   console: boolean;
+  /** Daily check for a new release, only while connected and through the connection. */
+  updateCheck: boolean;
+};
+
+/** The newest release on GitHub, as the last check found it. */
+export type UpdateInfo = {
+  current: string;
+  latest: string;
+  newer: boolean;
+  page: string;
+  notes: string;
+  publishedAt: string | null;
+  /** This build can download, verify and install it itself (the Windows exe). */
+  installable: boolean;
+  checkedAt: number;
 };
 
 export type Health = { ok: boolean; ms: number | null; checkedAt: number };
@@ -104,7 +119,13 @@ export type Session = {
   reconnects: number;
   killSwitch: boolean;
   traffic: Traffic;
+  /** Drops since the last manual connect, newest last; `outageCount` keeps counting past the list. */
+  outages: Outage[];
+  outageCount: number;
 };
+
+/** A stretch when traffic stopped getting through until it came back by itself. Unix ms. */
+export type Outage = { startedAt: number; endedAt: number | null };
 
 export type Status = {
   absolute: {
@@ -245,13 +266,17 @@ export const api = {
   about: () => backend.call<About>("about"),
   relaunchAsAdmin: () => backend.call<void>("relaunch_as_admin"),
   pingDns: (servers: string[]) => backend.call<(number | null)[]>("ping_dns", { servers }),
+  /** Through the connection when there is one; directly otherwise, since the user asked. */
+  checkUpdate: () => backend.call<UpdateInfo>("check_update"),
+  /** Downloads and verifies the update, then Phi2ray restarts as the new version. */
+  installUpdate: () => backend.call<void>("install_update"),
   quitApp: () => backend.call<void>("quit_app"),
   hideWindow: () => backend.call<void>("hide_window"),
   minimizeWindow: () => backend.call<void>("minimize_window"),
   /** Like the title bar's close button: asks first while connected. */
   closeWindow: () => backend.call<void>("close_window"),
-  /** Only the app's own fixed links ("github", "site"). */
-  openLink: (name: "github" | "site") => backend.call<void>("open_link", { name }),
+  /** Only the app's own fixed links. */
+  openLink: (name: "github" | "site" | "releases") => backend.call<void>("open_link", { name }),
 };
 
 export const onEvent = <T,>(event: string, cb: (payload: T) => void) => backend.on<T>(event, cb);

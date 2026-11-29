@@ -93,6 +93,9 @@ pub struct StatusView {
     /// Unix time in milliseconds.
     pub connected_since: Option<u64>,
     pub reconnects: u32,
+    /// Times the connection dropped and came back by itself since it was connected by hand.
+    #[serde(default)]
+    pub drops: u32,
     pub up_speed: u64,
     pub down_speed: u64,
     pub up_total: u64,

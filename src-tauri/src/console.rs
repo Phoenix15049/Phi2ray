@@ -266,6 +266,7 @@ fn status(app: &AppHandle, state: &AppState) -> StatusView {
         exit_country: session.and_then(|s| s.exit.as_ref()).and_then(|e| e.country.clone()),
         connected_since: session.map(|s| s.started_at),
         reconnects: session.map_or(0, |s| s.reconnects),
+        drops: session.map_or(0, |s| s.outage_count),
         up_speed: session.map_or(0, |s| s.traffic.up_speed),
         down_speed: session.map_or(0, |s| s.traffic.down_speed),
         up_total: session.map_or(0, |s| s.traffic.up_total),
@@ -1011,9 +1012,11 @@ mod install {
     fn write_app_record(bin: &Path) {
         let record = bin.join(APP_RECORD);
         std::thread::spawn(move || {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let Ok(bytes) = fs::read(&exe) else { return };
-            let json = serde_json::json!({ "path": exe, "sha256": hex::encode(Sha256::digest(&bytes)) });
+            // Hashed through the handle that keeps the exe from being swapped, so the record can
+            // only ever name the file that is running now.
+            let Ok(exe) = crate::platform::own_exe() else { return };
+            let Some(sha256) = crate::platform::own_exe_sha256() else { return };
+            let json = serde_json::json!({ "path": exe, "sha256": sha256 });
             let tmp = record.with_extension("tmp");
             if fs::write(&tmp, json.to_string()).is_ok() {
                 let _ = fs::rename(&tmp, &record);

@@ -324,6 +324,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_helper_accepts_every_xray_config_the_app_builds() {
+        use crate::helper_protocol::check_xray_config;
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws#x").unwrap();
+        let inb = inbounds();
+        let ports = [inb.socks_port, inb.http_port, inb.metrics_port, inb.probe_port];
+        for mode in [Mode::Tun, Mode::System, Mode::Manual] {
+            for settings in [Settings { mode, ..Settings::default() }, Settings { mode, ..everything_on() }] {
+                let assets = Assets { geoip: true, geosite: true };
+                check_xray_config(&build(&p, &inb, &settings, &assets), &ports).unwrap();
+            }
+        }
+        check_xray_config(&build_test(&p, 10900), &[10900]).unwrap();
+
+        // Anything that names a file, opens another listener or leaves this computer is refused.
+        let base = build(&p, &inb, &Settings::default(), &Assets { geoip: false, geosite: false });
+        let refused = |edit: &dyn Fn(&mut Value)| {
+            let mut config = base.clone();
+            edit(&mut config);
+            assert!(check_xray_config(&config, &ports).is_err(), "{config}");
+        };
+        refused(&|c| c["log"]["access"] = json!("/tmp/access.log"));
+        refused(&|c| c["log"]["error"] = json!("/tmp/error.log"));
+        refused(&|c| c["metrics"]["listen"] = json!("0.0.0.0:9999"));
+        refused(&|c| c["api"] = json!({ "tag": "api" }));
+        refused(&|c| c["inbounds"][0]["listen"] = json!("0.0.0.0"));
+        refused(&|c| c["inbounds"][0]["port"] = json!(1));
+        refused(&|c| c["inbounds"][0]["protocol"] = json!("dokodemo-door"));
+        refused(&|c| c["inbounds"][0]["streamSettings"] = json!({}));
+        assert!(check_xray_config(&build_test(&p, 10900), &[10901]).is_err());
+    }
+
+    #[test]
     fn configuration_exports_reimport_with_advanced_options() {
         let source = crate::parser::custom::tests::sample(true);
         let mut profile = crate::parser::parse_many(&source.to_string()).profiles.remove(0);

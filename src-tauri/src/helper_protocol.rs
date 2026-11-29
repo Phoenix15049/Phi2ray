@@ -247,6 +247,63 @@ fn check_endpoint_bridge(cfg: &Value, port: u16) -> Result<(), String> {
 
 /// Accepts only the shape of config `tun.rs` builds. sing-box keeps network rights, and a config
 /// can name files (logs, caches, certificates) and open control ports.
+/// Whether a VPN config matches connections by program, the only thing sing-box needs
+/// `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` for. Without such rules it runs without them.
+pub fn needs_process_lookup(config: &Value) -> bool {
+    config["route"]["rules"].as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| ["process_name", "process_path", "process_path_regex"].iter().any(|key| rule.get(key).is_some()))
+    })
+}
+
+/// The local side of an xray config, which the helper starts as the cores' account (outside the
+/// kill switch). Only the shape `config.rs` builds is accepted: listeners on this computer at the
+/// announced ports, no log files, no API or metrics listener. The server outbound itself was
+/// checked when the profile was imported and before it was started.
+pub fn check_xray_config(config: &Value, ports: &[u16]) -> Result<(), String> {
+    fn keys(what: &str, value: &Value, allowed: &[&str]) -> Result<(), String> {
+        let map = value.as_object().ok_or_else(|| format!("{what} isn't an object"))?;
+        match map.keys().find(|k| !allowed.contains(&k.as_str())) {
+            Some(key) => Err(format!("{what} has an unexpected field: {key}")),
+            None => Ok(()),
+        }
+    }
+    keys("config", config, &["log", "stats", "policy", "metrics", "inbounds", "outbounds", "routing"])?;
+    if let Some(log) = config.get("log") {
+        keys("log", log, &["loglevel", "access"])?;
+        if !log["loglevel"].is_string() || log.get("access").is_some_and(|access| access != "none") {
+            return Err("unexpected log settings".into());
+        }
+    }
+    if let Some(metrics) = config.get("metrics") {
+        keys("metrics", metrics, &["tag"])?;
+    }
+    if let Some(stats) = config.get("stats") {
+        keys("stats", stats, &[])?;
+    }
+    if let Some(policy) = config.get("policy") {
+        keys("policy", policy, &["system"])?;
+        keys("policy", &policy["system"], &["statsOutboundUplink", "statsOutboundDownlink"])?;
+    }
+    if let Some(routing) = config.get("routing") {
+        keys("routing", routing, &["domainStrategy", "rules"])?;
+    }
+    let inbounds = config["inbounds"].as_array().filter(|list| !list.is_empty()).ok_or("expected local inbounds")?;
+    for inbound in inbounds {
+        keys("inbound", inbound, &["tag", "listen", "port", "protocol", "settings", "sniffing"])?;
+        let port = inbound["port"].as_u64().and_then(|port| u16::try_from(port).ok());
+        if inbound["listen"] != "127.0.0.1" || !port.is_some_and(|port| ports.contains(&port)) {
+            return Err("inbounds must listen on this computer at the announced ports".into());
+        }
+        if !matches!(inbound["protocol"].as_str(), Some("http" | "socks")) {
+            return Err("unexpected inbound protocol".into());
+        }
+    }
+    if !config["outbounds"].as_array().is_some_and(|list| !list.is_empty()) {
+        return Err("expected outbounds".into());
+    }
+    Ok(())
+}
+
 pub fn check_tun_config(config: &Value, core_uid: u32) -> Result<(), String> {
     fn keys(what: &str, value: &Value, allowed: &[&str]) -> Result<(), String> {
         let map = value.as_object().ok_or_else(|| format!("{what} isn't an object"))?;

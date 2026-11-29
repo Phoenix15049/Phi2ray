@@ -1,5 +1,5 @@
 import { createContext, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Profile } from "./api";
+import type { Outage, Profile } from "./api";
 import { T, useT } from "./i18n";
 
 /** A server's delay: milliseconds, null for failed, "testing" while running, undefined if never tested. */
@@ -143,6 +143,7 @@ export const Icon = {
   down: () => svg(<path d="M12 4v15M6 13l6 6 6-6" />, 14),
   split: (size?: number) => svg(<path d="M4 12h6l4-6h6M14 18h6M10 12l4 6M17 3l3 3-3 3M17 15l3 3-3 3" />, size),
   alert: () => svg(<path d="M12 4 2.5 20h19zM12 10v4.5M12 17.5h.01" />, 12),
+  unlink: (size = 12) => svg(<path d="M9.5 6.5 11 5a4 4 0 0 1 5.7 5.7l-1.5 1.5M14.5 17.5 13 19a4 4 0 0 1-5.7-5.7l1.5-1.5M4 4l3 3M20 20l-3-3M4 12h2M12 20v-2" />, size),
   info: () =>
     svg(
       <>
@@ -458,6 +459,41 @@ export function countryName(code: string, lang: string) {
   } catch {
     return code;
   }
+}
+
+/**
+ * How often the connection dropped and came back by itself since it was connected by hand. The
+ * times show on hover or keyboard focus, newest first.
+ */
+export function DropBadge({ outages, count, lang }: { outages: Outage[]; count: number; lang: string }) {
+  const t = useT();
+  const locale = lang === "fa" ? "fa-IR" : "en-GB";
+  const clock = (ms: number) => new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const length = (o: Outage) => {
+    if (o.endedAt === null) return t("dropOngoing");
+    const seconds = Math.max(1, Math.round((o.endedAt - o.startedAt) / 1000));
+    return seconds < 60 ? t("dropSeconds", { n: seconds }) : formatDuration(o.endedAt - o.startedAt);
+  };
+  const label = t(count === 1 ? "dropsOne" : "dropsMany", { n: count });
+  const older = count - outages.length;
+  return (
+    <span className="drops" tabIndex={0} aria-label={label} data-open={outages[outages.length - 1]?.endedAt === null || undefined}>
+      {Icon.unlink(11)}
+      <span className="drops-count ltr">{count > 99 ? "99+" : count}</span>
+      <span className="drops-tip" role="tooltip">
+        <strong>{label}</strong>
+        <ol>
+          {[...outages].reverse().map((o) => (
+            <li key={o.startedAt}>
+              <span className="ltr">{clock(o.startedAt)}</span>
+              <span>{length(o)}</span>
+            </li>
+          ))}
+        </ol>
+        {older > 0 && <small>{t("dropsOlder", { n: older })}</small>}
+      </span>
+    </span>
+  );
 }
 
 export function formatDuration(ms: number) {

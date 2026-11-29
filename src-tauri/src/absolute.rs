@@ -382,6 +382,10 @@ pub fn verify(state: &AppState, proxy: &LocalProxy, settings: &Settings) -> Resu
 
 struct Native;
 
+/// Runs one of Phi2ray's fixed scripts in Windows PowerShell with a clean environment.
+#[cfg(all(windows, feature = "embed-cores"))]
+pub(crate) use native::powershell;
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -471,7 +475,7 @@ if($d.autoRunning){
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d.autoStart
 "#;
 
-    fn powershell(script: &str, input: &str) -> Result<String, String> {
+    pub(crate) fn powershell(script: &str, input: &str) -> Result<String, String> {
         use base64::Engine;
         let script = format!("$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);try{{{REGISTRY}{script}}}catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}");
         let encoded = base64::engine::general_purpose::STANDARD
@@ -486,10 +490,12 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
         }
         let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
         let executable = system.join("WindowsPowerShell/v1.0/powershell.exe");
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        // Nothing inherited: COR_PROFILER and similar would load code into this elevated shell.
+        crate::platform::clean_child_environment(&mut command);
+        let mut child = command
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .env("PSModulePath", system.join("WindowsPowerShell/v1.0/Modules"))
-            .env("PATH", &system)
             .creation_flags(crate::xray::CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -622,7 +628,9 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
     }
 
     pub fn guard(path: &Path, lease: &str) -> Result<Child, String> {
-        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        let mut command = Command::new(crate::platform::own_exe()?);
+        crate::platform::clean_child_environment(&mut command);
+        let mut child = command
             .arg("--absolute-watchdog")
             .arg(std::process::id().to_string())
             .arg(path)
@@ -790,6 +798,16 @@ pub fn watchdog_entry() -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The protection scripts run in PowerShell with the clean environment. Read-only: it only
+    /// asks for the current timezone, which loads the same module the scripts use.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_with_the_clean_environment() {
+        let out = native::powershell("Get-TimeZone | Out-Null; Write-Output 'ok'", "");
+        assert_eq!(out.as_deref().map(str::trim), Ok("ok"), "{out:?}");
+    }
+
     struct Fake {
         fail: Cell<bool>,
         reads: Cell<u32>,

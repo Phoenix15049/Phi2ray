@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,7 +31,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 
 struct Link {
-    stdin: Mutex<ChildStdin>,
+    /// Our end of the socket pair that is the helper's stdin and stdout.
+    stdin: Mutex<UnixStream>,
     child: Mutex<Child>,
     pending: Mutex<HashMap<u64, Sender<Outcome>>>,
     next_id: AtomicU64,
@@ -81,19 +84,29 @@ pub fn ensure() -> Result<(), String> {
         return Ok(());
     }
     let helper = locate()?;
+    // A socket pair rather than pipes: another program running as this user can open a pipe of
+    // ours through /proc/<pid>/fd and write requests into it, but a socket can't be opened that
+    // way. Only this process holds the other end.
+    let talk = || "Cannot talk to Phi2ray's helper.".to_string();
+    let (ours, theirs) = UnixStream::pair().map_err(|_| talk())?;
+    let theirs_out = theirs.try_clone().map_err(|_| talk())?;
+    let stdout = ours.try_clone().map_err(|_| talk())?;
+    // The command is a temporary, so its copies of the helper's end close right after the spawn;
+    // otherwise the helper exiting would never look like the end of the stream here.
     let mut child = host_command("pkexec")
         .arg(&helper)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::from(OwnedFd::from(theirs_out)))
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "pkexec wasn't found. Install polkit to use VPN mode and the kill switch.".to_string(),
             _ => format!("Cannot start Phi2ray's helper: {e}"),
         })?;
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-        return Err("Cannot talk to Phi2ray's helper.".into());
+    let stdin = ours;
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        return Err(talk());
     };
     let link = Arc::new(Link {
         stdin: Mutex::new(stdin),

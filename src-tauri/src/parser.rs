@@ -21,6 +21,8 @@ pub(crate) mod openvpn;
 pub(crate) mod singbox;
 #[path = "npvo.rs"]
 pub(crate) mod npvo;
+#[path = "foreign.rs"]
+mod foreign;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -219,7 +221,9 @@ pub fn parse_many(text: &str) -> Parsed {
     if text.len() > 8 * 1024 * 1024 {
         return Parsed { profiles: vec![], errors: vec!["Input exceeds 8 MB".into()], skipped: 1 };
     }
-    let body = if text.starts_with(['{', '[']) || text.contains("://") || wireguard::contains_interface(text) {
+    let body = if text.starts_with(['{', '[']) || text.contains("://") || wireguard::contains_interface(text)
+        || foreign::looks_like_clash(text)
+    {
         text.to_string()
     } else {
         match b64_decode(text) {
@@ -240,6 +244,10 @@ pub fn parse_many(text: &str) -> Parsed {
             Ok(profile) => push(&mut out, profile),
             Err(error) => fail(&mut out, error),
         }
+        return out;
+    }
+    if foreign::looks_like_clash(remaining) {
+        foreign::collect_clash(remaining, &mut out);
         return out;
     }
     let mut index = 0;
@@ -288,7 +296,11 @@ pub fn parse_many(text: &str) -> Parsed {
             match values.next() {
                 Some(Ok(value)) => {
                     let used = values.byte_offset();
-                    custom::collect(value, &mut out, 0);
+                    if foreign::is_sip008(&value) {
+                        foreign::collect_sip008(&value, &mut out);
+                    } else {
+                        custom::collect(value, &mut out, 0);
+                    }
                     index += remaining[..used].bytes().filter(|&b| b == b'\n').count();
                     remaining = &remaining[used..];
                     entries += 1;

@@ -1,6 +1,6 @@
 # Privacy policy
 
-Phi2ray has no accounts, telemetry, analytics or update check, and there's no Phi2ray server.
+Phi2ray has no accounts, telemetry or analytics, and there's no Phi2ray server.
 Your servers, subscriptions and settings stay on your computer, encrypted for your account.
 Logs are kept in memory only and are gone when Phi2ray closes.
 
@@ -47,6 +47,13 @@ Phi2ray only contacts other systems for the things below.
 
 The connection map can estimate your location from your computer's timezone locally. Absolute
 hides that marker because it changes the system timezone to the VPN exit's timezone.
+
+- **GitHub (`api.github.com`), for updates.** With *Settings → About → Check for updates* on
+  (the default), Phi2ray asks GitHub for the newest release at most once a day, and only while
+  connected, through your server: GitHub sees your server's address, never yours. *Check now*
+  while disconnected asks GitHub directly. The request carries a generic User-Agent and nothing
+  about you. On Windows, *Update* downloads the release file from GitHub through the same path.
+  Turn the setting off to stop automatic checks.
 
 These services have their own privacy policies. Your server's operator can see the traffic you
 send through it, as with any VPN or proxy.

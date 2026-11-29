@@ -137,6 +137,7 @@ impl Core {
         }
         verify(exe)?;
         let mut cmd = Command::new(exe);
+        crate::platform::clean_child_environment(&mut cmd);
         cmd.args(["run", "-format", "json", "-c", "stdin:"]).env("XRAY_LOCATION_ASSET", asset_dir);
         let mut child = self.launch("xray", cmd, &config.to_string())?;
 
@@ -204,6 +205,7 @@ impl Core {
         for attempt in 1..=2 {
             verify(exe)?;
             let mut cmd = Command::new(exe);
+            crate::platform::clean_child_environment(&mut cmd);
             cmd.args(["run", "-c", "stdin", "--disable-color", "-D"]).arg(work_dir);
             let mut child = self.launch("tun", cmd, &config.to_string())?;
             match wait_for_adapter(&mut child) {
@@ -265,6 +267,7 @@ impl Core {
         verify(exe)?;
         std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
+        crate::platform::clean_child_environment(&mut cmd);
         cmd.args(["run", "-c", "stdin", "--disable-color", "-D"]).arg(work_dir);
         let mut child = self.launch("sing-box bridge", cmd, &config.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -465,6 +468,7 @@ pub fn verify(exe: &Path) -> Result<(), String> {
 pub fn version(exe: &Path) -> Option<String> {
     verify(exe).ok()?;
     let mut cmd = Command::new(exe);
+    crate::platform::clean_child_environment(&mut cmd);
     cmd.arg("version").stdin(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {

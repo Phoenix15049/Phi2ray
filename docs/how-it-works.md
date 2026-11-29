@@ -43,17 +43,24 @@ On Linux the window never runs as root. A web view has no business being root, a
 wouldn't show it anyway. Everything that needs root is in one small program with three
 dependencies, `src-tauri/helper`.
 
-- `pkexec` starts it with pipes on its stdin and stdout. There's no socket and no background
-  service, so only the app that started it can talk to it. It's gone when the app is, and nothing
-  runs as root while the app isn't running.
+- `pkexec` starts it with a private socket pair as its stdin and stdout. There's no listening
+  socket and no background service. Other programs running as you can't open a socket through
+  `/proc/<pid>/fd` the way they could open a pipe, so only the app that started it can talk to
+  it (a debugger allowed to attach to Phi2ray could still reach it, as with any process). It's
+  gone when the app is, and nothing runs as root while the app isn't running.
 - It runs cores only from its own folder, and refuses to start if anyone but root could change
   that folder.
-- Xray runs as `phi2ray-core` with no extra rights. sing-box runs as the same account, with only
-  the five capabilities its own systemd unit asks for. Both lose every other capability, can't gain
-  new ones, and die with the helper.
-- It doesn't take the app's word for the sing-box config: it accepts exactly the shape Phi2ray
-  builds and refuses anything that could name a file or open a control port
-  (`check_tun_config` in `src-tauri/src/helper_protocol.rs`).
+- Xray runs as `phi2ray-core` with no extra rights. sing-box runs as the same account with the
+  network capabilities the adapter needs. Only when the split tunnel lists apps does it also get
+  the two capabilities its own systemd unit uses to see which program a connection belongs to
+  (`CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`). Both cores lose every other capability, can't
+  gain new ones, and die with the helper.
+- It doesn't take the app's word for any config: it accepts exactly the shape Phi2ray builds and
+  refuses anything that could name a file, open another listener or a control port
+  (`check_tun_config`, `check_bridge` and `check_xray_config` in
+  `src-tauri/src/helper_protocol.rs`). Each core then gets the config re-encoded from what was
+  checked, never the text that came in, so a duplicated JSON key can't mean one thing to the
+  check and another to the core.
 - The proxy modes without the kill switch need no root at all, so no password is asked for.
 
 ## The kill switch
@@ -110,7 +117,8 @@ the host's nftables chain. VM, container and bridge coverage depends on the host
   and check resolved hostnames for public addresses. Proxied subscriptions require the final
   URL. Plain `http://` subscriptions never update by themselves.
 - Error messages never include a subscription link or a server's password, so logs are safe to
-  share, and the window itself never receives your servers' passwords.
+  share. The window doesn't receive your servers' passwords, except when you ask for them:
+  copying a configuration, or a proxy URL with its password.
 
 ## Staying connected
 
@@ -129,6 +137,32 @@ unpacked into `C:\Program Files\Phi2ray`, where only administrators can change a
 is checked against the hash recorded at build time and kept open with writing blocked until
 Phi2ray exits. Your data lives in the same place, in a folder per account, so Phi2ray never writes
 where other programs could redirect it.
+
+The elevated app also distrusts what a normal program could have changed for it:
+
+- **Its environment.** Windows builds the environment of an elevated app from the user's own
+  settings, which any program running as the user can edit. Phi2ray drops the variables that
+  WebView2, .NET, Go and the cores read before anything else starts, and every program it starts
+  (Xray, sing-box, PowerShell for Absolute) gets a fixed minimal environment instead.
+- **DLLs next to the exe.** The exe links its imports from System32 only, and libraries loaded
+  later by name come from System32 too.
+- **Its own file.** The running exe is held open so it can't be renamed and replaced. The
+  Absolute recovery guard and the `phi2ray start` record only ever use that exact file.
+
+## Updates
+
+Phi2ray asks GitHub for the newest release once a day, only while connected and through your
+server, and only with *Check for updates* on. *Check now* works any time. On Windows, *Update*:
+
+1. downloads `Phi2ray-<version>-windows-x64.exe` from this repository's release, from GitHub's
+   own hosts over HTTPS, into the administrators-only `Program Files\Phi2ray\updates` folder;
+2. checks its size and SHA-256 against the digest GitHub publishes for the file, its version
+   details, and, when the running exe is signed, a valid signature from the same publisher;
+3. puts it in place of the running exe (same path and name, so shortcuts keep working), checks it
+   once more through a handle that keeps it from changing, starts it and exits.
+
+If any check fails, nothing is changed. Linux packages update through the system's package
+manager; Phi2ray only tells you a new version is out.
 
 ## Console control
 
@@ -161,6 +195,8 @@ src-tauri/src/
   config.rs, tun.rs       Xray and sing-box configs
   split.rs                split tunnel rules
   parser.rs               share links and subscriptions
+  foreign.rs              Clash / Mihomo YAML and SIP008, turned into share links
+  update.rs               the update check and the verified Windows update
   subscription.rs         downloading and merging subscriptions
   netinfo.rs              the connection info lookup
   platform.rs             what differs between systems (Linux: the *_linux.rs files)

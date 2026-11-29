@@ -59,6 +59,8 @@ let settings: Settings = {
   selected: profiles[0].id,
   language: params.get("lang") === "fa" ? "fa" : "en",
   theme: (params.get("theme") as Settings["theme"]) ?? DEFAULT_SETTINGS.theme,
+  // ?absolute previews the Absolute palette.
+  absoluteMode: params.has("absolute"),
   split: params.get("split")
     ? { enabled: true, mode: "exclude", apps: ["Telegram.exe"], sites: ["digikala.com"] }
     : DEFAULT_SETTINGS.split,
@@ -77,6 +79,15 @@ let session: Session | null =
         reconnects: 0,
         killSwitch: true,
         traffic: { upSpeed: 96_000, downSpeed: 2_300_000, upTotal: 21_000_000, downTotal: 486_000_000 },
+        // ?drops shows the drop counter with a few past drops.
+        outages: params.has("drops")
+          ? [
+              { startedAt: Date.now() - 520_000, endedAt: Date.now() - 506_000 },
+              { startedAt: Date.now() - 300_000, endedAt: Date.now() - 296_000 },
+              { startedAt: Date.now() - 61_000, endedAt: Date.now() - 18_000 },
+            ]
+          : [],
+        outageCount: params.has("drops") ? 3 : 0,
       }
     : null;
 const logs: string[] = [];
@@ -225,6 +236,8 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
       reconnects: 0,
       killSwitch: settings.absoluteMode || settings.killSwitch,
       traffic: { upSpeed: 0, downSpeed: 0, upTotal: 0, downTotal: 0 },
+      outages: [],
+      outageCount: 0,
     };
     setTimeout(() => {
       if (session) session = { ...session, health: { ok: true, ms: 184, checkedAt: Date.now() }, exit: { ip: "2.59.135.114", country: "DE" } };
@@ -327,6 +340,25 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
   },
   clear_logs: () => {
     logs.length = 0;
+  },
+  // ?update pretends a newer release exists.
+  check_update: async () => {
+    await wait(700);
+    const newer = params.has("update");
+    return {
+      current: "0.2.4",
+      latest: newer ? "0.2.5" : "0.2.4",
+      newer,
+      page: "https://github.com/Phoenix15049/Phi2ray/releases/tag/v0.2.5",
+      notes: "",
+      publishedAt: null,
+      installable: newer,
+      checkedAt: Date.now(),
+    };
+  },
+  install_update: async () => {
+    await wait(1500);
+    throw "Updates can't be installed in the preview.";
   },
   test_delays: async ({ ids }) => {
     const targets = ids.length ? profiles.filter((p) => ids.includes(p.id)) : profiles;

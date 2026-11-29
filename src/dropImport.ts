@@ -36,6 +36,11 @@ export function importFileError(error: unknown) {
 type TranslateError = (key: ReturnType<typeof importFileError>) => string;
 type ConfigInput = { text: string; warnings: string[] };
 
+/** A Clash or Mihomo document: a top-level `proxies:` list. */
+export function looksLikeClash(text: string): boolean {
+  return /^proxies:/m.test(text);
+}
+
 export function looksLikeOpenvpn(text: string): boolean {
   return /^[ \t]*(?:(?:tls-)?client\b|dev[ \t]+tun\d*\b)/m.test(text) && /^[ \t]*remote[ \t]+\S+/m.test(text);
 }
@@ -49,8 +54,9 @@ function isStandardConfig(text: string): boolean {
     || looksLikeOpenNpv(text)
     || /^\s*\[Interface\]/im.test(text)
     || /^\s*\[/.test(text)
-    || /^\s*\{/.test(text) && /"(?:outbounds|endpoints|type|protocol|format)"\s*:/.test(text)
-    || looksLikeOpenvpn(text);
+    || /^\s*\{/.test(text) && /"(?:outbounds|endpoints|type|protocol|format|servers)"\s*:/.test(text)
+    || looksLikeOpenvpn(text)
+    || looksLikeClash(text);
 }
 
 function standardFile(text: string): string | undefined {
@@ -157,6 +163,8 @@ export async function readImportFiles(files: File[], translate: TranslateError):
       content = standard ?? content;
       // Keep a multiline OpenVPN profile intact when it shares a batch with share links or JSON.
       if (looksLikeOpenvpn(content)) content = JSON.stringify({ format: "openvpn", config: content });
+      // A Clash file is a whole document; wrapped, it can share a batch with other files.
+      else if (looksLikeClash(content) && files.length > 1) content = JSON.stringify({ format: "clash", config: content });
       append(content);
     } catch (error) {
       warn(translate(importFileError(error)));

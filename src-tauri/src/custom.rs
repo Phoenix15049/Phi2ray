@@ -22,6 +22,12 @@ pub(super) fn collect(value: Value, out: &mut Parsed, depth: usize) {
             Ok(p) if out.profiles.len() < MAX_PROFILES => push(out, p),
             _ => fail(out, "JSON: unsupported or invalid share link".into()),
         },
+        // A Clash file sharing a batch with other files arrives wrapped, like OpenVPN profiles.
+        value if value["format"] == "clash" => match value["config"].as_str() {
+            Some(text) => super::foreign::collect_clash(text, out),
+            None => fail(out, "JSON: missing Clash configuration text".into()),
+        },
+        value if super::foreign::is_sip008(&value) => super::foreign::collect_sip008(&value, out),
         value => match profile(&value) {
             Ok(p) => push(out, p),
             Err(e) => fail(out, format!("JSON: {e}")),

@@ -79,6 +79,44 @@ pub struct Session {
     pub reconnects: u32,
     pub kill_switch: bool,
     pub traffic: Traffic,
+    /// Times the connection dropped since it was started by hand, newest last, at most
+    /// `MAX_OUTAGES`. `outage_count` keeps counting past that.
+    pub outages: Vec<Outage>,
+    pub outage_count: u32,
+}
+
+/// A stretch when traffic stopped getting through (or a core had to be restarted) after the
+/// connection was up, until it came back by itself.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outage {
+    /// Unix time in milliseconds.
+    pub started_at: u64,
+    /// None while it lasts.
+    pub ended_at: Option<u64>,
+}
+
+/// How many drops a session keeps the times of.
+const MAX_OUTAGES: usize = 50;
+
+impl Session {
+    /// Starts an outage unless one is already open.
+    fn begin_outage(&mut self, now: u64) {
+        if self.outages.last().is_some_and(|o| o.ended_at.is_none()) {
+            return;
+        }
+        self.outage_count = self.outage_count.saturating_add(1);
+        self.outages.push(Outage { started_at: now, ended_at: None });
+        if self.outages.len() > MAX_OUTAGES {
+            self.outages.remove(0);
+        }
+    }
+
+    fn end_outage(&mut self, now: u64) {
+        if let Some(open) = self.outages.last_mut().filter(|o| o.ended_at.is_none()) {
+            open.ended_at = Some(now.max(open.started_at));
+        }
+    }
 }
 
 /// Bytes through the server: current speed (per second) and totals for this session.
@@ -517,6 +555,8 @@ fn start(
         reconnects: 0,
         kill_switch: settings.kill_switch,
         traffic: Traffic::default(),
+        outages: Vec::new(),
+        outage_count: 0,
     };
     let metrics_port = random_port()?;
     let (probe_port, probe_user, probe_pass) = (random_port()?, random_string(12), random_string(24));
@@ -817,6 +857,8 @@ fn supervise(app: AppHandle, generation: u64) {
     let mut traffic_warned = false;
     let mut next_absolute_check = Instant::now() + Duration::from_secs(60);
     let mut next_firewall_check = Instant::now();
+    // A failed check only counts as a drop once traffic has got through at least once.
+    let mut ever_healthy = false;
     // Restarts in a row that didn't bring traffic back.
     let mut fruitless_restarts = 0u32;
 
@@ -942,6 +984,7 @@ fn supervise(app: AppHandle, generation: u64) {
             link.session.health = Some(Health { ok: healthy, ms, checked_at: now_ms() });
             if healthy {
                 link.session.state = LinkState::Connected;
+                link.session.end_outage(now_ms());
                 let remembered = remember_server(&state, link, exit.is_some() || is_https_probe(&url));
                 if exit.is_some() {
                     link.session.exit = exit;
@@ -953,6 +996,7 @@ fn supervise(app: AppHandle, generation: u64) {
         save_verified_entry(&state, remembered);
 
         if healthy {
+            ever_healthy = true;
             if fruitless_restarts > 0 {
                 log(&state, "[app] Traffic is getting through again");
             }
@@ -965,6 +1009,11 @@ fn supervise(app: AppHandle, generation: u64) {
         next_check = Instant::now() + UNHEALTHY_INTERVAL;
         if failures == 1 {
             log(&state, "[app] Health check failed");
+            if ever_healthy {
+                if let Some(link) = state.link.lock().unwrap().as_mut() {
+                    link.session.begin_outage(now_ms());
+                }
+            }
         }
         if failures >= MAX_FAILURES << fruitless_restarts.min(3) && auto_reconnect(&state) {
             // The server or network hiccuped: a fresh xray drops stale connections.
@@ -990,11 +1039,11 @@ fn supervise(app: AppHandle, generation: u64) {
 
 /// Withdraw dependent routes before replacing Xray and rotate private endpoints on recovery.
 fn restart(state: &AppState) -> Result<(), String> {
-    let (profile, mut settings, address, ip, reconnects, profile_key) = {
+    let (profile, mut settings, address, ip, reconnects, profile_key, outages, outage_count) = {
         let link = state.link.lock().unwrap();
         let link = link.as_ref().ok_or("Not connected.")?;
         (link.profile.clone(), link.settings.clone(), link.server_address.clone(), link.server_ip,
-            link.session.reconnects, link.profile_key.clone())
+            link.session.reconnects, link.profile_key.clone(), link.session.outages.clone(), link.session.outage_count)
     };
     {
         let store = state.store.lock().unwrap();
@@ -1019,6 +1068,9 @@ fn restart(state: &AppState) -> Result<(), String> {
     match result {
         Ok(mut link) => {
             link.session.reconnects = reconnects.saturating_add(1);
+            // The same connection to the user: its drop history goes on.
+            link.session.outages = outages;
+            link.session.outage_count = outage_count;
             *state.link.lock().unwrap() = Some(link);
             Ok(())
         }
@@ -1050,9 +1102,13 @@ fn auto_reconnect(state: &AppState) -> bool {
     s.absolute_mode || s.auto_reconnect
 }
 
+/// Reconnecting always means the connection dropped, so it opens an outage too.
 fn set_state(state: &AppState, link_state: LinkState) {
     if let Some(link) = state.link.lock().unwrap().as_mut() {
         link.session.state = link_state;
+        if link_state == LinkState::Reconnecting {
+            link.session.begin_outage(now_ms());
+        }
     }
 }
 
@@ -1316,6 +1372,46 @@ mod tests {
         assert!(parse_absolute_entry_ip("1.1.1.1:443").is_err());
         let old: crate::parser::LibraryPreferences = serde_json::from_str(r#"{"starred":true}"#).unwrap();
         assert!(old.absolute_entry_ip.is_none() && old.verified_absolute_entry.is_none());
+    }
+
+    fn session() -> Session {
+        Session {
+            profile_id: "p".into(), mode: Mode::Tun, socks_port: 1, http_port: 2, socks_user: String::new(),
+            socks_pass: String::new(), started_at: 0, state: LinkState::Connected, health: None, exit: None,
+            reconnects: 0, kill_switch: true, traffic: Traffic::default(), outages: Vec::new(), outage_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_drop_is_counted_once_until_traffic_comes_back() {
+        let mut s = session();
+        s.begin_outage(1_000);
+        // Failed checks, a restart and Reconnecting during the same drop add nothing.
+        s.begin_outage(2_000);
+        s.begin_outage(3_000);
+        assert_eq!((s.outage_count, s.outages.len()), (1, 1));
+        s.end_outage(4_000);
+        s.end_outage(9_000);
+        assert_eq!(s.outages[0], Outage { started_at: 1_000, ended_at: Some(4_000) });
+        s.begin_outage(5_000);
+        assert_eq!(s.outage_count, 2);
+        assert_eq!(s.outages[1].ended_at, None);
+    }
+
+    #[test]
+    fn only_the_newest_drop_times_are_kept() {
+        let mut s = session();
+        for i in 0..(MAX_OUTAGES as u64 + 5) {
+            s.begin_outage(i * 10);
+            s.end_outage(i * 10 + 5);
+        }
+        assert_eq!(s.outage_count as usize, MAX_OUTAGES + 5);
+        assert_eq!(s.outages.len(), MAX_OUTAGES);
+        assert_eq!(s.outages[0].started_at, 50);
+        // Serialized for the window with camelCase names.
+        let view = serde_json::to_value(&s).unwrap();
+        assert_eq!(view["outageCount"], MAX_OUTAGES + 5);
+        assert!(view["outages"][0]["startedAt"].is_u64() && view.get("socksPass").is_none());
     }
 
     #[test]
