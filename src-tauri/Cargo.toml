@@ -5,7 +5,6 @@ description = "A small, careful Xray client for Windows and Linux: VPN mode, kil
 authors = ["M.R. Yadollahi"]
 license = "MIT"
 repository = "https://github.com/Phoenix15049/Phi2ray"
-homepage = "https://github.com/Phoenix15049/Phi2ray"
 readme = "../README.md"
 keywords = ["xray", "vless", "vpn", "proxy", "tauri"]
 edition = "2021"

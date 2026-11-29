@@ -26,8 +26,10 @@ pub struct Rules {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub apps: Vec<PathBuf>,
     pub allow_lan: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub strict: bool,
     pub tun_luid: Option<u64>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub bootstrap_app: Option<PathBuf>,
 }
 

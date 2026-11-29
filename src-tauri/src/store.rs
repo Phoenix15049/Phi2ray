@@ -267,6 +267,7 @@ impl Store {
     /// Copies a store from an earlier location into `new`, once (only while `new` doesn't exist).
     /// The old file is only read, and only a store that decrypts and parses is carried over;
     /// nothing at the old location is renamed or deleted.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn migrate(old: &Path, new: &Path) {
         if new.exists() {
             return;

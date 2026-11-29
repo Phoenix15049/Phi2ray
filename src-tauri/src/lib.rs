@@ -43,6 +43,9 @@ use rand::Rng;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::Semaphore;
+// Registered in release builds only (see `run`); named here so every build uses the dependency.
+#[cfg(debug_assertions)]
+use tauri_plugin_single_instance as _;
 
 use crate::connection::{now_ms, Health, Link, Session};
 use crate::parser::{Profile, ProfileView};
@@ -716,8 +719,13 @@ async fn ping_dns(app: AppHandle, servers: Vec<String>) -> Result<Vec<Option<u32
 /// Disconnects (restoring the network) and exits.
 #[tauri::command]
 async fn quit_app(app: AppHandle) -> Result<(), String> {
+    // Quitting never gets stuck. If something can't be restored, its recovery record stays: the
+    // Absolute recovery guard retries as soon as this process is gone, and the next start does
+    // too. Rules that are still in place keep blocking (fail-closed) until then.
     blocking(app, |app, state| {
-        connection::shutdown(state)?;
+        if let Err(e) = connection::shutdown(state) {
+            connection::log(state, format!("[app] Quit before everything was restored: {e}"));
+        }
         app.exit(0);
         Ok(())
     })
@@ -1178,6 +1186,7 @@ pub fn run() {
             // Single-exe builds unpack their cores first; other builds use the core folder.
             // When unpacking fails they run no core at all: never one found next to the exe,
             // where anyone could have put it.
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut paths = paths;
             let core_error = match cores::target_dir() {
                 None => {
@@ -1210,7 +1219,6 @@ pub fn run() {
             }
             #[cfg(windows)]
             {
-                platform::set_child_temp(paths.work.clone());
                 if let Err(e) = &exe_lock {
                     logs.lock().unwrap().push(format!("[app] {e}"));
                 }

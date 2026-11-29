@@ -21,6 +21,7 @@ pub fn target_dir() -> Option<Result<PathBuf, String>> {
 }
 
 /// Unpacks (when needed), verifies and locks every embedded file in `dir`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn install(dir: &Path) -> Result<(), String> {
     imp::install(dir)
 }
@@ -164,6 +165,7 @@ mod imp {
         None
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn install(_dir: &Path) -> Result<(), String> {
         Ok(())
     }

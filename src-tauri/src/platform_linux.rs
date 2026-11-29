@@ -72,6 +72,7 @@ pub fn listener_pids(ports: &[u16]) -> Option<Vec<Vec<u32>>> {
 }
 
 /// Not used here: data lives in the user's own folder.
+#[allow(dead_code)]
 pub fn current_user_sid() -> Option<String> {
     None
 }

@@ -104,6 +104,7 @@ struct BrowserLocationPolicies {
 }
 
 impl Backup {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn same_settings(&self, other: &Self) -> bool {
         self.id == other.id && self.dst_disabled == other.dst_disabled && self.auto_start == other.auto_start
             && self.location == other.location
@@ -306,8 +307,21 @@ async fn lookup(proxy: &LocalProxy, manual: &str) -> Result<Destination, String>
         }
         Ok(bytes)
     }
+    // A fresh connection's first requests can fail while the transport warms up (XHTTP and CDN
+    // fronts especially), so each lookup gets three tries before Absolute gives up.
+    async fn retried(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+        let mut last = Err("Timezone lookup through the VPN failed.".to_string());
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+            last = body(client, url).await;
+            if last.is_ok() { break; }
+        }
+        last
+    }
     // Query a literal IPv4 destination so the result matches IPv4-only user traffic.
-    let trace = body(&client, "https://1.1.1.1/cdn-cgi/trace").await?;
+    let trace = retried(&client, "https://1.1.1.1/cdn-cgi/trace").await?;
     let trace = std::str::from_utf8(&trace).map_err(|_| "Invalid protected IP response")?;
     let ip = trace
         .lines()
@@ -319,7 +333,7 @@ async fn lookup(proxy: &LocalProxy, manual: &str) -> Result<Destination, String>
         return destination(&serde_json::json!({"ip":ip.to_string()}), manual);
     }
     let automatic: Result<Destination, String> = async {
-        let bytes = body(&client, &format!("https://ipapi.co/{ip}/json/")).await?;
+        let bytes = retried(&client, &format!("https://ipapi.co/{ip}/json/")).await?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid timezone response")?;
         if value["ip"].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) != Some(ip) {
             return Err("Timezone lookup IP does not match the protected exit".into());
@@ -446,8 +460,8 @@ if($d.browsers){
     const APPLY_TIMEZONE: &str = r#"
 $d=[Console]::In.ReadToEnd()|ConvertFrom-Json
 [void][TimeZoneInfo]::FindSystemTimeZoneById($d.id)
-& ([IO.Path]::Combine([Environment]::GetFolderPath('System'),'tzutil.exe')) /s $d.id
-if($LASTEXITCODE -ne 0){throw 'Timezone update failed'}
+$o=& ([IO.Path]::Combine([Environment]::GetFolderPath('System'),'tzutil.exe')) /s $d.id 2>&1
+if($LASTEXITCODE -ne 0){throw "Timezone update failed (tzutil $LASTEXITCODE): $o"}
 if((Get-TimeZone).Id -ne $d.id){throw 'Timezone verification failed'}
 "#;
     const RESTORE: &str = r#"
@@ -457,8 +471,8 @@ Stop-Service tzautoupdate -ErrorAction Stop
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start 4
 $id=$d.id
 if($d.dstDisabled){$id+='_dstoff'}
-& ([IO.Path]::Combine([Environment]::GetFolderPath('System'),'tzutil.exe')) /s $id
-if($LASTEXITCODE -ne 0){throw 'Timezone restore failed'}
+$o=& ([IO.Path]::Combine([Environment]::GetFolderPath('System'),'tzutil.exe')) /s $id 2>&1
+if($LASTEXITCODE -ne 0){throw "Timezone restore failed (tzutil $LASTEXITCODE): $o"}
 if((Get-TimeZone).Id -ne $d.id){throw 'Timezone restore verification failed'}
 Write-RegistryValue $locationConsent Value $d.location String
 if($null -ne $d.policies){
@@ -475,9 +489,22 @@ if($d.autoRunning){
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d.autoStart
 "#;
 
+    /// The script's own message, without the CLIXML records PowerShell may add to stderr.
+    pub(super) fn script_error(stderr: &str) -> String {
+        let text: Vec<&str> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("#< CLIXML") && !line.starts_with('<'))
+            .collect();
+        let text = text.join(" ");
+        if text.is_empty() { "no details".into() } else { text.chars().take(300).collect() }
+    }
+
     pub(crate) fn powershell(script: &str, input: &str) -> Result<String, String> {
         use base64::Engine;
-        let script = format!("$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);try{{{REGISTRY}{script}}}catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}");
+        // No progress records: with stderr redirected PowerShell would write them there as CLIXML
+        // ("Preparing modules for first use"), burying the real error message.
+        let script = format!("$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);try{{{REGISTRY}{script}}}catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}");
         let encoded = base64::engine::general_purpose::STANDARD
             .encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         use std::os::windows::ffi::OsStringExt;
@@ -491,7 +518,7 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
         let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
         let executable = system.join("WindowsPowerShell/v1.0/powershell.exe");
         let mut command = Command::new(executable);
-        // Nothing inherited: COR_PROFILER and similar would load code into this elevated shell.
+        // Without COR_PROFILER and similar, which would load code into this elevated shell.
         crate::platform::clean_child_environment(&mut command);
         let mut child = command
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
@@ -521,10 +548,7 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
         }
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
         if !output.status.success() {
-            return Err(format!(
-                "Windows protection update failed: {}",
-                String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>()
-            ));
+            return Err(format!("Windows protection update failed: {}", script_error(&String::from_utf8_lossy(&output.stderr))));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim_start_matches('\u{feff}').trim().into())
     }
@@ -799,8 +823,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// The protection scripts run in PowerShell with the clean environment. Read-only: it only
-    /// asks for the current timezone, which loads the same module the scripts use.
+    #[cfg(windows)]
+    #[test]
+    fn script_errors_drop_powershell_progress_records() {
+        let stderr = "#< CLIXML
+Timezone update failed (tzutil 1): boom
+<Objs Version=\"1.1.0.1\"><Obj S=\"progress\">Preparing modules</Obj></Objs>
+";
+        assert_eq!(native::script_error(stderr), "Timezone update failed (tzutil 1): boom");
+        assert_eq!(native::script_error(""), "no details");
+    }
+
+    /// The protection scripts run in PowerShell with the cleaned environment. Read-only: it
+    /// only asks for the current timezone, which loads the same module the scripts use.
     #[cfg(windows)]
     #[test]
     fn powershell_runs_with_the_clean_environment() {

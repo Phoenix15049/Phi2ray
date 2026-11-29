@@ -64,13 +64,15 @@ pub fn build(t: &TunInput) -> Result<Value, String> {
         // Second line of defence against loops: xray's own traffic always leaves directly.
         // Matched by full path, so another program named xray.exe stays in the tunnel.
         route_rules.push(xray_rule(t.xray_exe));
+    }
+    if s.absolute_mode {
+        // Capture IPv6, then reject it; changing DNS preference alone does not block IPv6.
+        route_rules.push(json!({ "ip_cidr": ["::/0"], "action": "reject" }));
+    }
+    if t.core_uid.is_none() {
         route_rules.push(json!({ "ip_cidr": [server_cidr], "outbound": "direct" }));
     }
     let mut dns_rules = Vec::new();
-    if s.absolute_mode {
-        // Capture IPv6, then reject it; changing DNS preference alone does not block IPv6.
-        route_rules.insert(4, json!({ "ip_cidr": ["::/0"], "action": "reject" }));
-    }
 
     // Split tunnel rules come right after the safety rules above, so they decide first.
     let mut final_outbound = "proxy";
@@ -306,6 +308,15 @@ mod tests {
         assert!(crate::helper_protocol::needs_process_lookup(&linux(&apps)));
         // The Windows config still keeps xray out by its path.
         assert!(crate::helper_protocol::needs_process_lookup(&build(&input(&plain)).unwrap()));
+        // Absolute's IPv6 block follows the safety rules on both systems (CI dumps both shapes).
+        let strict = crate::absolute::effective(&Settings { absolute_mode: true, ..Settings::default() });
+        let reject = json!({ "ip_cidr": ["::/0"], "action": "reject" });
+        let c = linux(&strict);
+        assert_eq!(c["route"]["rules"][3], reject);
+        check_tun_config(&c, 990).unwrap();
+        let w = build(&input(&strict)).unwrap();
+        assert_eq!(w["route"]["rules"][4], reject);
+        assert_eq!(w["route"]["rules"][5]["outbound"], "direct");
 
         let split = SplitTunnel { enabled: true, mode: SplitMode::Exclude, apps: vec!["firefox".into()], sites: vec!["a.com".into(), "1.2.3.4".into()] };
         for mode in [SplitMode::Exclude, SplitMode::Include] {

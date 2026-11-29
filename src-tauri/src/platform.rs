@@ -324,67 +324,60 @@ pub use imp::*;
 
 // The elevated app gets its environment from the user's profile (`HKCU\Environment`), which any
 // program running as the user can change without admin rights. Variables read by WebView2,
-// .NET, Go or Xray could then make an elevated process load the attacker's code or config.
-// Release builds drop them before anything else runs, and every program Phi2ray starts gets a
-// fixed, minimal environment instead of the inherited one.
+// .NET, Go, PowerShell or the cores could then make an elevated process load the attacker's code
+// or config. Release builds drop them before anything else runs, and every program Phi2ray
+// starts gets the inherited environment without them, with `PATH` and the Windows folder fixed
+// to the system's. The rest stays: Windows' own tools (PowerShell, `tzutil`) need the session's
+// normal variables, and with an empty environment `tzutil /s` fails.
 
-/// Prefixes of variables that change how WebView2, .NET, Go or the cores behave.
+/// Prefixes of variables that change how WebView2, .NET, Go, PowerShell or the cores behave,
+/// or where they send traffic or look for certificates.
 #[cfg(windows)]
-#[cfg_attr(debug_assertions, allow(dead_code))]
-const UNTRUSTED_PREFIXES: [&str; 9] =
-    ["WEBVIEW2_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "XRAY_", "V2RAY_", "GO", "SING_BOX"];
+const UNTRUSTED_PREFIXES: [&str; 16] = [
+    "WEBVIEW2_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "XRAY_", "V2RAY_", "GO", "SING_BOX",
+    "PSMODULEPATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_", "PSEXECUTIONPOLICY",
+];
+
+#[cfg(windows)]
+fn untrusted(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    UNTRUSTED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
 
 /// Removes the variables above from this process. Call first thing, while only one thread runs.
 #[cfg(windows)]
 #[cfg_attr(debug_assertions, allow(dead_code))]
 pub fn drop_untrusted_environment() {
-    let untrusted: Vec<_> = std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| {
-            let name = name.to_string_lossy().to_ascii_uppercase();
-            UNTRUSTED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        })
-        .collect();
-    for name in untrusted {
+    let names: Vec<_> = std::env::vars_os().map(|(name, _)| name).filter(|name| untrusted(name)).collect();
+    for name in names {
         std::env::remove_var(name);
     }
 }
 
-/// Where started programs keep temporary files: Phi2ray's own protected folder once known.
-#[cfg(windows)]
-static CHILD_TEMP: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(windows)]
-pub fn set_child_temp(dir: std::path::PathBuf) {
-    let _ = CHILD_TEMP.set(dir);
-}
-
-/// Replaces the inherited environment of a program Phi2ray starts with the few system
-/// variables Windows programs rely on. The program's own settings come from its arguments,
-/// its stdin and variables the caller sets afterwards.
+/// The environment for a program Phi2ray starts (cores, PowerShell, its own recovery guard and
+/// an updated copy of itself): inherited, minus the untrusted variables, with `PATH`,
+/// `SystemRoot` and `windir` set to the system's own folders.
 #[cfg(windows)]
 pub fn clean_child_environment(cmd: &mut std::process::Command) {
     use std::os::windows::ffi::OsStringExt;
+    for (name, _) in std::env::vars_os() {
+        if untrusted(&name) {
+            cmd.env_remove(&name);
+        }
+    }
     let mut buffer = vec![0u16; 1024];
     let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
         as usize;
-    cmd.env_clear();
     if n == 0 || n >= buffer.len() {
         return;
     }
     let windows = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
-    let system = windows.join("System32");
-    let drive: String = windows.to_string_lossy().chars().take(2).collect();
-    let temp = CHILD_TEMP.get().cloned().unwrap_or_else(|| windows.join("Temp"));
-    let mut path = std::ffi::OsString::from(system.as_os_str());
+    let mut path = std::ffi::OsString::from(windows.join("System32").as_os_str());
     path.push(";");
     path.push(windows.as_os_str());
-    cmd.env("SystemRoot", &windows)
-        .env("windir", &windows)
-        .env("SystemDrive", drive)
-        .env("PATH", path)
-        .env("TEMP", &temp)
-        .env("TMP", &temp);
+    path.push(";");
+    path.push(windows.join("System32").join("Wbem").as_os_str());
+    cmd.env("SystemRoot", &windows).env("windir", &windows).env("PATH", path);
 }
 
 /// The running exe, held open without delete sharing. The portable exe usually sits in a folder
@@ -486,17 +479,30 @@ mod tests {
     #[test]
     fn started_programs_get_only_the_system_environment() {
         use std::os::windows::process::CommandExt;
-        // Variables the user can set for every program, standing in for an attacker's.
+        // Variables the user can set for every program, inherited the way the elevated app would
+        // inherit them without its startup drop.
+        let planted = [("XRAY_LOCATION_CONFDIR", r"C:\x"), ("COR_PROFILER_PATH", r"C:\x.dll"), ("GODEBUG", "x=1")];
+        for (name, value) in planted {
+            std::env::set_var(name, value);
+        }
         let mut cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
-        cmd.args(["/d", "/c", "set"]).env("XRAY_LOCATION_CONFDIR", r"C:\x").env("COR_PROFILER_PATH", r"C:\x.dll")
-            .creation_flags(crate::xray::CREATE_NO_WINDOW);
+        cmd.args(["/d", "/c", "set"]).creation_flags(crate::xray::CREATE_NO_WINDOW);
         super::clean_child_environment(&mut cmd);
-        let out = String::from_utf8_lossy(&cmd.output().unwrap().stdout).to_ascii_uppercase();
+        let output = cmd.output();
+        for (name, _) in planted {
+            std::env::remove_var(name);
+        }
+        let out = String::from_utf8_lossy(&output.unwrap().stdout).to_ascii_uppercase();
         let names: Vec<&str> = out.lines().filter_map(|line| line.split_once('=').map(|(name, _)| name)).collect();
-        for expected in ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "TEMP", "TMP"] {
+        // The session's normal variables stay: Windows' own tools need them.
+        for expected in ["SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE"] {
             assert!(names.contains(&expected), "{expected} missing from {names:?}");
         }
-        assert!(!out.contains("XRAY_") && !out.contains("COR_PROFILER") && !out.contains("USERPROFILE"), "{out}");
+        for (name, _) in planted {
+            assert!(!names.contains(&name), "{name} was passed on");
+        }
+        let path = out.lines().find_map(|line| line.strip_prefix("PATH=")).unwrap();
+        assert!(path.starts_with(&std::env::var("SystemRoot").unwrap().to_ascii_uppercase()), "{path}");
     }
 
     #[test]
