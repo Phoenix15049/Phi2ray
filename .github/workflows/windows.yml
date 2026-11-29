@@ -1,7 +1,8 @@
 # Builds and tests the Windows side on every push and pull request. The kill switch, Absolute,
 # core unpacking and the console pipe have Windows-only code and tests that the Linux check never
 # compiles. Nothing here changes a network or installs a core: the tests only build rules and
-# configs in memory, and the console test uses a private local pipe.
+# configs in memory, and the console test uses a private local pipe. The last step changes and
+# restores this throwaway runner's timezone and location settings, as Absolute does.
 name: Windows check
 
 on:
@@ -44,3 +45,11 @@ jobs:
         run: |
           cargo build --locked --manifest-path src-tauri/cli/Cargo.toml
           cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_console_tool_talks_to_the_pipe
+
+      # Absolute's Windows side, for real: snapshot, location block, timezone change, then
+      # restoration to exactly the snapshot. This runner is a throwaway VM, and the test refuses
+      # to run anywhere that isn't one. No network, firewall rule or core is involved.
+      - name: Test Absolute's Windows settings on this runner
+        env:
+          PHI2RAY_DESTRUCTIVE_CI: "1"
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored --exact --nocapture absolute::tests::ci_absolute_applies_and_restores_windows_settings

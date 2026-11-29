@@ -823,6 +823,64 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// Whether this run may change the machine's Windows settings: only on a GitHub-hosted runner
+    /// (a throwaway VM) that the workflow marked for it. Asking for it anywhere else stops the
+    /// test before it reads, let alone changes, anything.
+    #[cfg(windows)]
+    fn destructive_ci_allowed() -> bool {
+        if std::env::var("PHI2RAY_DESTRUCTIVE_CI").as_deref() != Ok("1") {
+            return false;
+        }
+        let hosted = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        assert!(hosted, "PHI2RAY_DESTRUCTIVE_CI is only for GitHub-hosted runners; nothing was changed.");
+        true
+    }
+
+    /// The whole Windows side of Absolute, as the app runs it: snapshot, location block, timezone
+    /// change, then restoration to exactly the snapshot. It changes the machine, so it is ignored
+    /// by plain `cargo test` and only runs on a GitHub-hosted runner (see `destructive_ci_allowed`
+    /// and the Windows check workflow). No network, firewall or core is involved.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn ci_absolute_applies_and_restores_windows_settings() {
+        if !destructive_ci_allowed() {
+            eprintln!("Skipped: this test only runs on a GitHub-hosted runner with PHI2RAY_DESTRUCTIVE_CI=1.");
+            return;
+        }
+        let original = Native.read().expect("read the runner's settings");
+        let target = if original.id == "Tokyo Standard Time" { "W. Europe Standard Time" } else { "Tokyo Standard Time" };
+        let dir = std::env::temp_dir().join(format!("phi2ray-absolute-ci-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("absolute-backup.json");
+
+        let applied = (|| -> Result<(), String> {
+            save_backup(&record, &Native, "0123456789abcdef", true)?;
+            Native.block_location(true)?;
+            let blocked = Native.read()?;
+            if !blocked.location_protected(true) {
+                return Err("location protection was not applied".into());
+            }
+            Native.apply_timezone(target)?;
+            let changed = Native.read()?;
+            if changed.id != target || changed.dst_disabled {
+                return Err(format!("timezone is {}, expected {target}", changed.id));
+            }
+            Ok(())
+        })();
+        // Restoration runs whatever happened above, as the app's recovery does.
+        let restored = restore_with(&record, &Native);
+        let now = Native.read().expect("read the runner's settings again");
+        let record_left = record.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        applied.expect("Absolute's Windows settings could not be applied");
+        restored.expect("Absolute's Windows settings could not be restored");
+        assert!(now.same_settings(&original), "not restored: before {original:?}, after {now:?}");
+        assert!(!record_left, "a restored record must be removed");
+    }
+
     #[cfg(windows)]
     #[test]
     fn script_errors_drop_powershell_progress_records() {
