@@ -39,6 +39,22 @@ pub fn check(url: &str, proxy: &LocalProxy) -> Option<u32> {
     tauri::async_runtime::block_on(measure(url, proxy))
 }
 
+/// Independent targets for a second opinion, on other operators than the usual test URLs.
+const SECOND_OPINION: [&str; 2] = ["https://1.1.1.1/cdn-cgi/trace", "https://cp.cloudflare.com/generate_204"];
+
+/// The one to ask when `test_url` failed: never the same host, so one site being down (or
+/// blocked at the exit) can't pass for the whole connection being down.
+pub(crate) fn second_opinion_url(test_url: &str) -> &'static str {
+    let host = |url: &str| url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let tested = host(test_url);
+    SECOND_OPINION.iter().copied().find(|url| host(url) != tested).unwrap_or(SECOND_OPINION[0])
+}
+
+/// Whether traffic gets through to a second, independent target.
+pub fn second_opinion(test_url: &str, proxy: &LocalProxy) -> bool {
+    check(second_opinion_url(test_url), proxy).is_some()
+}
+
 pub(crate) fn client(proxy: Option<&LocalProxy>) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder().no_proxy().timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
@@ -119,6 +135,13 @@ fn parse_trace(body: &str) -> Option<ExitInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_second_opinion_never_asks_the_same_host() {
+        assert_eq!(second_opinion_url("https://www.gstatic.com/generate_204"), "https://1.1.1.1/cdn-cgi/trace");
+        assert_eq!(second_opinion_url("https://1.1.1.1/cdn-cgi/trace"), "https://cp.cloudflare.com/generate_204");
+        assert_eq!(second_opinion_url("not a url"), "https://1.1.1.1/cdn-cgi/trace");
+    }
 
     #[test]
     fn trace() {

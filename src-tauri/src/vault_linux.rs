@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
@@ -97,10 +97,30 @@ fn keyring(create: bool) -> Result<Option<Secret>, String> {
     wait.recv_timeout(KEYRING_TIMEOUT).map_err(|_| "the keyring didn't answer".to_string())?
 }
 
+/// Makes the app's own data folder private (0700) when it is ours but more open than that.
+/// Distributions with a `002` umask, Ubuntu among them, create it group-writable, and the key file
+/// must not sit where anyone else could replace it. A folder owned by someone else, or a link, is
+/// left alone and refused by the check that follows.
+fn secure_folder(dir: &std::path::Path, uid: u32) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("Cannot inspect {}: {e}", dir.display()))?;
+    if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Cannot make {} private: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn file_key(create: bool) -> Result<Option<Secret>, String> {
     let path = key_file()?;
+    // Without a key file there is nothing to check unless one is about to be made: the keyring
+    // holds the key on most desktops, and the folder's permissions don't matter to it.
+    if !create && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
     let uid = unsafe { libc::geteuid() };
-    let directory = fs::symlink_metadata(path.parent().ok_or("Missing key directory")?).map_err(|e| e.to_string())?;
+    let folder = path.parent().ok_or("Missing key directory")?;
+    secure_folder(folder, uid)?;
+    let directory = fs::symlink_metadata(folder).map_err(|e| e.to_string())?;
     if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o022 != 0 {
         return Err("The key directory must belong to you and cannot be writable by other users.".into());
     }
@@ -224,6 +244,22 @@ mod tests {
         if keys.is_empty() {
             keys.push((Kind::File as u8, [7; KEY_LEN]));
         }
+    }
+
+    #[test]
+    fn a_group_writable_data_folder_is_made_private() {
+        let dir = std::env::temp_dir().join(format!("phi2ray-umask-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // What a 002 umask (Ubuntu) gives a new folder.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        secure_folder(&dir, uid).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // Someone else's folder is never touched.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        secure_folder(&dir, uid.wrapping_add(1)).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o775);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

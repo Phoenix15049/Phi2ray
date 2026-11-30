@@ -859,6 +859,8 @@ fn supervise(app: AppHandle, generation: u64) {
     let mut next_firewall_check = Instant::now();
     // A failed check only counts as a drop once traffic has got through at least once.
     let mut ever_healthy = false;
+    // Logged once per stretch in which only the test URL fails.
+    let mut test_url_only = false;
     // Restarts in a row that didn't bring traffic back.
     let mut fruitless_restarts = 0u32;
 
@@ -997,6 +999,7 @@ fn supervise(app: AppHandle, generation: u64) {
 
         if healthy {
             ever_healthy = true;
+            test_url_only = false;
             if fruitless_restarts > 0 {
                 log(&state, "[app] Traffic is getting through again");
             }
@@ -1016,6 +1019,24 @@ fn supervise(app: AppHandle, generation: u64) {
             }
         }
         if failures >= MAX_FAILURES << fruitless_restarts.min(3) && auto_reconnect(&state) {
+            // A restart drops every open connection, so first ask a second, independent target
+            // through the same private proxy. If it answers, the connection works and only the
+            // test URL is failing: nothing to fix by restarting.
+            if probe::second_opinion(&url, &via) {
+                if !current() {
+                    return;
+                }
+                if !test_url_only {
+                    log(&state, "[app] The test URL doesn't answer, but traffic gets through. Xray keeps running.");
+                    test_url_only = true;
+                }
+                // Not a drop after all.
+                if let Some(link) = state.link.lock().unwrap().as_mut() {
+                    link.session.end_outage(now_ms());
+                }
+                failures = 0;
+                continue;
+            }
             // The server or network hiccuped: a fresh xray drops stale connections.
             let Ok(_guard) = state.switching.try_lock() else { continue };
             if !current() {
