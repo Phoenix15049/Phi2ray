@@ -38,8 +38,12 @@ struct Peer {
     allowed_ips: Vec<String>,
 }
 
+/// Used when a config doesn't set an MTU. wg-quick would derive 1420 from an Ethernet link, but
+/// mobile, PPPoE and already-tunnelled paths are often smaller, and there the full-size packets
+/// are silently dropped: the handshake succeeds, then pages stall or crawl. 1280, the smallest
+/// IPv6 MTU and what WARP uses, gets through those paths for a few percent of throughput.
 fn default_mtu() -> u16 {
-    1420
+    1280
 }
 
 fn default_routes() -> Vec<String> {
@@ -408,15 +412,38 @@ pub(crate) fn outbound(p: &Profile, ipv4_only: bool) -> Value {
     json!({ "tag": "proxy", "protocol": "wireguard", "settings": settings })
 }
 
+/// Tag on DNS queries Xray makes for the WireGuard outbound; routing sends them into the tunnel.
+pub(crate) const DNS_TAG: &str = "wg-dns";
+
+/// Xray's DNS section for a WireGuard profile.
+///
+/// WireGuard carries IP packets, so Xray has to turn every hostname it is given (system and
+/// manual proxy modes, the test URL) into an address itself. Without this section it asks the
+/// operating system, outside the tunnel: the lookup leaks, filtered networks answer with
+/// poisoned addresses, and with the kill switch on it fails outright. That looked like "connected
+/// but nothing loads". The profile's own DNS servers are used, else public resolvers, always
+/// queried through the tunnel.
+pub(crate) fn dns(p: &Profile, ipv4_only: bool) -> Value {
+    let settings = p.outbound_settings.as_ref();
+    let has_ipv6 = !ipv4_only && settings.and_then(|s| s["address"].as_array())
+        .is_some_and(|addresses| addresses.iter().any(|a| !is_ipv4_text(a)));
+    let mut servers: Vec<Value> = settings.and_then(|s| s["remoteDNS"].as_array()).cloned().unwrap_or_default();
+    servers.retain(|server| server.is_string() && (has_ipv6 || is_ipv4_text(server)));
+    if servers.is_empty() {
+        servers = vec![json!("1.1.1.1"), json!("8.8.8.8")];
+    }
+    json!({ "tag": DNS_TAG, "servers": servers, "queryStrategy": if has_ipv6 { "UseIP" } else { "UseIPv4" } })
+}
+
 fn is_ipv4_text(value: &Value) -> bool {
     value.as_str().is_some_and(|address| !address.contains(':'))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn fixture() -> String {
+    pub(crate) fn fixture() -> String {
         let b64 = base64::engine::general_purpose::STANDARD;
         format!(
             concat!(
@@ -491,6 +518,43 @@ mod tests {
         assert_eq!(view["protocol"], "wireguard");
         assert!(view["insecure"].is_null());
         assert!(view.get("secret").is_none() && view.get("outboundSettings").is_none());
+    }
+
+    #[test]
+    fn hostnames_are_resolved_through_the_tunnel() {
+        use crate::config::{build, build_test, Assets, Inbounds};
+        use crate::store::{Mode, Settings};
+        let profile = parse_many(&fixture()).profiles.remove(0);
+        let inb = Inbounds { socks_port: 1, http_port: 2, metrics_port: 3, probe_port: 4,
+            socks_user: "u".into(), socks_pass: "p".into(), probe_user: "u".into(), probe_pass: "p".into() };
+        let assets = Assets { geoip: false, geosite: false };
+
+        // Proxy modes keep IPv6 and use the profile's own resolvers.
+        let system = build(&profile, &inb, &Settings { mode: Mode::System, bypass_lan: true, ..Settings::default() }, &assets);
+        assert_eq!(system["dns"], json!({ "tag": DNS_TAG, "servers": ["10.7.0.1", "fd00::1"], "queryStrategy": "UseIP" }));
+        // The private resolver must not be caught by the LAN bypass that sends 10.0.0.0/8 direct.
+        let rules = system["routing"]["rules"].as_array().unwrap();
+        let tunnel = rules.iter().position(|r| r["inboundTag"] == json!([DNS_TAG])).unwrap();
+        let lan = rules.iter().position(|r| r["outboundTag"] == "direct").unwrap();
+        assert!(tunnel < lan && rules[tunnel]["outboundTag"] == "proxy");
+
+        // VPN mode without IPv6 asks only for IPv4 addresses, from IPv4 resolvers.
+        let vpn = build(&profile, &inb, &Settings { mode: Mode::Tun, ipv6: false, ..Settings::default() }, &assets);
+        assert_eq!(vpn["dns"]["servers"], json!(["10.7.0.1"]));
+        assert_eq!(vpn["dns"]["queryStrategy"], "UseIPv4");
+
+        // No DNS in the profile: public resolvers, still through the tunnel. The delay test too.
+        let bare = parse_many(&fixture().replace("DNS = 10.7.0.1, fd00::1\r\n", "")).profiles.remove(0);
+        assert_eq!(build_test(&bare, 5)["dns"]["servers"], json!(["1.1.1.1", "8.8.8.8"]));
+        // A config without an MTU gets one that fits small paths; a stated MTU is kept.
+        let no_mtu = parse_many(&fixture().replace("MTU = 1380\r\n", "")).profiles.remove(0);
+        assert_eq!(build_test(&no_mtu, 5)["outbounds"][0]["settings"]["mtu"], 1280);
+        assert_eq!(build_test(&profile, 5)["outbounds"][0]["settings"]["mtu"], 1380);
+
+        // Other protocols leave lookups to the server, as before.
+        let other = parse_many("trojan://secret@relay.invalid:443#t").profiles.remove(0);
+        assert!(build(&other, &inb, &Settings::default(), &assets).get("dns").is_none());
+        assert!(build_test(&other, 5).get("dns").is_none());
     }
 
     #[test]

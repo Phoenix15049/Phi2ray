@@ -47,6 +47,12 @@ pub fn build(p: &Profile, inb: &Inbounds, s: &Settings, assets: &Assets) -> Valu
         json!({ "type": "field", "inboundTag": ["probe-in"], "outboundTag": "proxy" }),
     ];
     if s.absolute_mode { rules.push(json!({"type":"field","ip":["::/0"],"outboundTag":"block"})); }
+    // WireGuard's own lookups go through the tunnel, even to a private resolver like 10.7.0.1.
+    let ipv4_only = s.mode == Mode::Tun && !s.ipv6;
+    let wireguard = p.protocol == Protocol::Wireguard;
+    if wireguard {
+        rules.push(json!({ "type": "field", "inboundTag": [crate::parser::wireguard::DNS_TAG], "outboundTag": "proxy" }));
+    }
 
     // In VPN mode sing-box does the split (it also sees apps); here only for the proxy modes.
     let split = if s.mode == Mode::Tun { None } else { s.split.rules().filter(|r| r.has_sites()) };
@@ -133,13 +139,16 @@ pub fn build(p: &Profile, inb: &Inbounds, s: &Settings, assets: &Assets) -> Valu
             }
         ],
         "outbounds": [
-            outbound(p, s.mode == Mode::Tun && !s.ipv6),
+            outbound(p, ipv4_only),
             { "tag": "direct", "protocol": "freedom" },
             { "tag": "block", "protocol": "blackhole" }
         ],
         // AsIs: never resolve domains locally just to match rules, so DNS does not leak.
         "routing": { "domainStrategy": "AsIs", "rules": rules }
     });
+    if wireguard {
+        config["dns"] = crate::parser::wireguard::dns(p, ipv4_only);
+    }
     // The HTTP inbound is for the proxy modes only (the system proxy and apps set up by hand).
     // System mode remains compatible with apps that can't send proxy credentials.
     if s.mode != Mode::Tun {
@@ -162,11 +171,16 @@ pub fn build(p: &Profile, inb: &Inbounds, s: &Settings, assets: &Assets) -> Valu
 
 /// Minimal config for the delay test: one local HTTP inbound, everything goes to the server.
 pub fn build_test(p: &Profile, http_port: u16) -> Value {
-    json!({
+    let mut config = json!({
         "log": { "loglevel": "none" },
         "inbounds": [{ "tag": "http", "listen": "127.0.0.1", "port": http_port, "protocol": "http", "settings": {} }],
         "outbounds": [outbound(p, false)]
-    })
+    });
+    // With no routing rules every query, like all traffic, goes to the only outbound.
+    if p.protocol == Protocol::Wireguard {
+        config["dns"] = crate::parser::wireguard::dns(p, false);
+    }
+    config
 }
 
 pub fn for_export(p: &Profile) -> Value {
@@ -336,6 +350,19 @@ pub(crate) mod tests {
             }
         }
         check_xray_config(&build_test(&p, 10900), &[10900]).unwrap();
+        let wg = crate::parser::parse_many(&crate::parser::wireguard::tests::fixture()).profiles.remove(0);
+        for settings in [Settings::default(), Settings { mode: Mode::System, ..everything_on() }] {
+            let config = build(&wg, &inb, &settings, &Assets { geoip: true, geosite: true });
+            check_xray_config(&config, &ports).unwrap();
+            for dns in [json!({ "tag": "wg-dns", "servers": ["localhost"], "queryStrategy": "UseIP" }),
+                json!({ "tag": "wg-dns", "servers": ["1.1.1.1"], "queryStrategy": "UseIP", "hosts": { "a": "b" } }),
+                json!({ "tag": "other", "servers": ["1.1.1.1"], "queryStrategy": "UseIP" })] {
+                let mut config = config.clone();
+                config["dns"] = dns;
+                assert!(check_xray_config(&config, &ports).is_err());
+            }
+        }
+        check_xray_config(&build_test(&wg, 10900), &[10900]).unwrap();
 
         // Anything that names a file, opens another listener or leaves this computer is refused.
         let base = build(&p, &inb, &Settings::default(), &Assets { geoip: false, geosite: false });

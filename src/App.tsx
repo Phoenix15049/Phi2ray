@@ -1145,7 +1145,13 @@ export default function App() {
                               )}
                             </span>
                           </span>
-                          <Latency value={delays[p.id]} />
+                        </button>
+                        <button type="button" className={`row-ping ${delays[p.id] === undefined ? "icon-btn idle" : ""}`}
+                          disabled={testing}
+                          aria-label={`${t("testServer")} · ${p.name}`}
+                          title={t(delays[p.id] === undefined ? "testServer" : "retestServer")}
+                          onClick={() => void testProfiles([p.id])}>
+                          {delays[p.id] === undefined ? Icon.pulse() : <Latency value={delays[p.id]} />}
                         </button>
                         <button className="icon-btn row-menu" aria-haspopup="menu" aria-label={`${t("profileActions")} · ${p.name}`} title={t("profileActions")}
                           onClick={(event) => openMenu(target, event.currentTarget)} onKeyDown={contextProps(target).onKeyDown}>

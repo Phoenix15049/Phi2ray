@@ -257,9 +257,15 @@ fn parse_quality(v: &Value, ip: IpAddr) -> Quality {
     let risk = percent(&entry["risk"]);
     let found = &entry["detections"];
     let flag = |key: &str| found[key].as_bool();
-    let attack_count = entry["attack_history"].as_object().and_then(|counts| {
-        counts.values().try_fold(0u64, |total, count| total.checked_add(integer(count)?))
-    }).filter(|count| *count <= 9_007_199_254_740_991);
+    // proxycheck.io only includes the history when there is some, so an answer that checked the
+    // address (it has detections) and has none means nothing on record, not "unknown".
+    let attack_count = match &entry["attack_history"] {
+        Value::Null => found.is_object().then_some(0),
+        Value::Object(counts) => counts.values()
+            .try_fold(0u64, |total, count| total.checked_add(integer(count)?))
+            .filter(|count| *count <= 9_007_199_254_740_991),
+        _ => None,
+    };
     Quality {
         score: risk.map(|risk| 100 - risk),
         score_source: risk.map(|_| "proxycheck.io"),
@@ -541,6 +547,10 @@ mod tests {
         assert_eq!(parse_quality(&json!({ "1.1.1.1": { "risk": 900 } }), ip).score, None);
         let missing = parse_quality(&json!({ "1.1.1.1": { "detections": {"vpn": true}, "attack_history": {"login_attempt": "bad"} } }), ip);
         assert_eq!((missing.risk, missing.vpn, missing.tor, missing.attack_count), (None, Some(true), None, None));
+        // A checked address with no history has no recorded attacks; without detections, nothing is known.
+        assert_eq!(parse_quality(&json!({ "1.1.1.1": { "detections": {"vpn": false} } }), ip).attack_count, Some(0));
+        assert_eq!(parse_quality(&json!({ "1.1.1.1": { "detections": {}, "attack_history": null } }), ip).attack_count, Some(0));
+        assert_eq!(parse_quality(&json!({ "1.1.1.1": { "risk": 10 } }), ip).attack_count, None);
         assert_eq!(reversed("1.2.3.4".parse().unwrap()).as_deref(), Some("4.3.2.1"));
         assert_eq!(reversed("2606:4700::1".parse().unwrap()), None);
     }

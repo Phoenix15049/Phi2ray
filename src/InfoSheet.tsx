@@ -228,12 +228,33 @@ const FLAGS: ["vpn" | "hosting" | "proxy" | "tor" | "compromised" | "scraper", S
   ["scraper", "qualityScraperFlag"],
 ];
 
+const NETWORKS: Record<string, StringKey> = {
+  residential: "networkResidential",
+  business: "networkBusiness",
+  wireless: "networkWireless",
+  hosting: "networkHosting",
+};
+
+/** proxycheck.io's network type in the UI language; an unfamiliar one is shown as given. */
+function networkLabel(network: string, t: ReturnType<typeof useT>) {
+  const key = NETWORKS[network.toLowerCase()];
+  return key ? t(key) : network;
+}
+
 function QualityCard({ quality: q }: { quality: Quality }) {
   const t = useT();
   const answered = q.blocklists.filter((b) => b.listed !== null);
   const listed = q.blocklists.filter((b) => b.listed).length;
   const flagged = q.compromised === true || (q.attackCount ?? 0) > 0 || listed > 0;
-  const threat = flagged ? "qualityReports" : q.compromised === false && q.attackCount === 0 ? "qualityNoReports" : "qualityUnknown";
+  // A verdict needs at least one source that actually looked at this address; the line under it
+  // says which ones did, so "clean" and "couldn't check" are never confused.
+  const checked = q.compromised !== null || q.attackCount !== null || answered.length > 0;
+  const threat: StringKey = flagged ? "qualityReports" : checked ? "qualityNoReports" : "qualityNotChecked";
+  const evidence = [
+    q.compromised === true && t("qualityActivitySeen"),
+    q.attackCount !== null && (q.attackCount > 0 ? t("qualityAttacks", { n: q.attackCount.toLocaleString() }) : t("qualityNoAttacks")),
+    answered.length > 0 && (listed ? t("blocklistsListed", { n: listed, m: answered.length }) : t("blocklistsClean", { m: answered.length })),
+  ].filter(Boolean).join(" · ") || t("qualityNoSource");
   const riskTone = q.risk === null ? "" : q.risk >= 75 ? "bad" : q.risk >= 40 ? "warn" : "ok";
   const metrics: [StringKey, number | null, string][] = [
     ["qualityReputation", q.score, riskTone],
@@ -255,9 +276,10 @@ function QualityCard({ quality: q }: { quality: Quality }) {
         </div>
         {q.scoreSource && <p className="hint">{t("qualityScoreFrom", { source: q.scoreSource })}</p>}
         {q.error && <p className="hint" role="status">{t("qualityUnavailable")} · <bdi>{q.error}</bdi></p>}
-        <div className="quality-threat">
-          <div><span>{t("qualityThreat")}</span><strong data-tone={flagged ? "bad" : ""}>{t(threat)}</strong></div>
-          <span>{t("qualityAttackCount")} <bdi>{q.attackCount?.toLocaleString() ?? "—"}</bdi></span>
+        <div className="quality-threat" data-tone={flagged ? "bad" : checked ? "ok" : ""}>
+          <span>{t("qualityThreat")}</span>
+          <strong>{t(threat)}</strong>
+          <span className="quality-evidence">{evidence}</span>
         </div>
         <dl className="quality-signals">
           {FLAGS.map(([key, label]) => (
@@ -269,11 +291,11 @@ function QualityCard({ quality: q }: { quality: Quality }) {
             </div>
           ))}
         </dl>
-        {(q.network || q.operator) && <p className="hint"><bdi>{[q.operator, q.network].filter(Boolean).join(" · ")}</bdi></p>}
+        {(q.network || q.operator) && <p className="hint">{t("qualityNetwork")}: <bdi>{[q.network && networkLabel(q.network, t), q.operator].filter(Boolean).join(" · ")}</bdi></p>}
         {q.blocklists.length > 0 && (
           <details className="blocklists">
             <summary className={`blocklists-title ${listed ? "listed" : ""}`}>
-              {answered.length ? t("blocklistsListed", { n: listed, m: answered.length }) : t("blocklistsUnknown")}
+              {!answered.length ? t("blocklistsUnknown") : listed ? t("blocklistsListed", { n: listed, m: answered.length }) : t("blocklistsClean", { m: answered.length })}
             </summary>
             <ul>
               {q.blocklists.map((b) => (

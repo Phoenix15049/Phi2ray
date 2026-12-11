@@ -1536,6 +1536,39 @@ select {
   background: transparent;
   color: var(--text);
 }
+/* Pings one server: a faint icon until it has a result, then the result itself, which pings again. */
+.row-ping {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 8px;
+  transition: background-color 0.16s, color 0.16s;
+}
+.row-ping.idle {
+  width: 28px;
+  color: var(--text-3);
+}
+.row-ping.idle svg {
+  width: 14px;
+  height: 14px;
+}
+.server-row .row-ping:hover:not(:disabled), .server-row .row-ping:focus-visible {
+  background: var(--hover);
+}
+.server-row .row-ping.idle:hover:not(:disabled) {
+  color: var(--accent);
+}
+.row-ping:not(.idle):disabled {
+  opacity: 1;
+  cursor: default;
+}
+.row-ping + .row-menu {
+  margin-inline-start: 0;
+}
 .server-name-line {
   min-width: 0;
   display: flex;
@@ -2179,13 +2212,10 @@ select {
   background: color-mix(in srgb, var(--bg) 82%, var(--warn));
   animation: rise 0.35s var(--glide) both;
 }
+/* A section is a heading over its plates, not a card of its own: one level of nesting only. */
 .settings-section {
   scroll-margin-top: 6px;
-  margin-bottom: 16px;
-  padding: 0 9px 9px;
-  border-radius: 16px;
-  background: color-mix(in srgb, var(--fill) 5%, var(--bg));
-  box-shadow: 0 0 0 1px var(--line);
+  margin-bottom: 20px;
 }
 .settings-section > h3 {
   position: sticky;
@@ -2194,15 +2224,16 @@ select {
   display: flex;
   align-items: center;
   gap: 9px;
-  margin: 0 -9px 9px;
+  /* Reaches the page edges (the body's inline padding) so scrolled rows pass under it cleanly. */
+  margin: 0 0 8px;
+  margin-inline: -16px -10px;
   padding: 8px 10px;
-  border-radius: 16px 16px 0 0;
-  border-bottom: 1px solid var(--line);
+  padding-inline-start: 18px;
   font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
-  background: color-mix(in srgb, var(--fill) 16%, var(--bg));
+  background: var(--bg);
 }
 :root[lang="fa"] .settings-section > h3 {
   font-weight: 400;
@@ -2227,7 +2258,7 @@ select {
   height: 15px;
 }
 .section-hint {
-  margin-bottom: 8px;
+  margin: -2px 2px 8px;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-3);
@@ -2241,10 +2272,12 @@ select {
   background: var(--surface);
   box-shadow: 0 0 0 1px var(--line);
 }
-.group + .group,
-.choices + .group,
-.dns-picker + .group {
+/* The same gap between any two blocks of a section. */
+.settings-section > :not(h3, .section-hint) + * {
   margin-top: 8px;
+}
+.settings-section > .hint {
+  margin-inline: 2px;
 }
 .row-setting {
   position: relative;
@@ -2283,6 +2316,11 @@ select {
   border-radius: 8px;
   color: var(--accent);
   background: var(--accent-soft);
+}
+/* With a description under the title, the icon stays beside the title instead of floating mid-text. */
+.row-setting:has(.row-text > span) > .row-icon {
+  align-self: flex-start;
+  margin-top: 1px;
 }
 .row-icon svg {
   width: 15px;
@@ -2501,12 +2539,14 @@ select {
   font-weight: 400;
   color: var(--text-3);
 }
+/* The test sits at the foot of the server list it measures, inside the same plate. */
 .dns-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-top: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
 }
 .dns-foot .hint {
   margin: 0;
@@ -2852,20 +2892,27 @@ select {
 .quality [data-tone="ok"] { color: var(--ok); }
 .quality [data-tone="warn"] { color: var(--warn); }
 .quality [data-tone="bad"] { color: var(--bad); }
+/* Verdict first, then the evidence behind it; the tone only tints, the words carry the meaning. */
 .quality-threat {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 1fr auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 5px 10px;
+  gap: 3px 10px;
   margin: 10px 0 6px;
-  padding: 8px;
+  padding: 8px 10px;
   border-radius: 9px;
+  border-inline-start: 3px solid var(--line);
   background: var(--hover);
   font-size: 11px;
   color: var(--text-2);
 }
-.quality-threat strong { display: block; color: var(--text); font-size: 12px; }
+.quality-threat strong { color: var(--text); font-size: 12.5px; }
+.quality-threat[data-tone] { color: var(--text-2); }
+.quality-threat[data-tone="ok"] { border-inline-start-color: var(--ok); }
+.quality-threat[data-tone="ok"] strong { color: var(--ok); }
+.quality-threat[data-tone="bad"] { border-inline-start-color: var(--bad); }
+.quality-threat[data-tone="bad"] strong { color: var(--bad); }
+.quality-evidence { grid-column: 1 / -1; line-height: 1.45; }
 .quality-signals { margin: 0; }
 .quality-signals > div {
   display: flex;
@@ -2877,11 +2924,19 @@ select {
 }
 .quality-signals dd { margin: 0; color: var(--text-2); text-align: end; }
 .absolute-card {
-  margin-bottom: 10px;
-  padding: 12px;
-  border: 1px solid var(--line);
+  padding: 12px 12px 10px;
   border-radius: 14px;
   background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+/* Rows inside the card line up with its text instead of indenting a second time. */
+.absolute-card > .row-setting {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+.absolute-card > .row-setting:hover {
+  background: none;
 }
 .absolute-card-head {
   display: grid;

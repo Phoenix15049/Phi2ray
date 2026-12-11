@@ -267,7 +267,18 @@ pub fn check_xray_config(config: &Value, ports: &[u16]) -> Result<(), String> {
             None => Ok(()),
         }
     }
-    keys("config", config, &["log", "stats", "policy", "metrics", "inbounds", "outbounds", "routing"])?;
+    keys("config", config, &["log", "stats", "policy", "metrics", "inbounds", "outbounds", "routing", "dns"])?;
+    // Only WireGuard's resolver list: plain addresses, no hosts file entries or local servers.
+    if let Some(dns) = config.get("dns") {
+        keys("dns", dns, &["tag", "servers", "queryStrategy"])?;
+        let servers = dns["servers"].as_array().filter(|list| (1..=32).contains(&list.len()));
+        if dns["tag"] != "wg-dns"
+            || !matches!(dns["queryStrategy"].as_str(), Some("UseIP" | "UseIPv4"))
+            || !servers.is_some_and(|list| list.iter().all(|s| s.as_str().is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())))
+        {
+            return Err("unexpected DNS settings".into());
+        }
+    }
     if let Some(log) = config.get("log") {
         keys("log", log, &["loglevel", "access"])?;
         if !log["loglevel"].is_string() || log.get("access").is_some_and(|access| access != "none") {

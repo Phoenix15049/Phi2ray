@@ -277,7 +277,7 @@ export function SettingsSheet(p: Props) {
             {p.status.absolute.locationBlocked && <div className="absolute-current">
               <span>{t("absoluteWindowsLocation")}</span><bdi>{t("absoluteLocationBlocked")}</bdi>
             </div>}
-            <Row icon={Icon.globe()} title={t("absoluteBrowserLocation")} hint={t(p.status.absolute.browserLocationPolicy ? "absoluteBrowserPolicySet" : "absoluteBrowserLocationHint")}>
+            <Row title={t("absoluteBrowserLocation")} hint={t(p.status.absolute.browserLocationPolicy ? "absoluteBrowserPolicySet" : "absoluteBrowserLocationHint")}>
               <Switch checked={s.absoluteBrowserLocation} label={t("absoluteBrowserLocation")}
                 onChange={(v) => p.onChange({ absoluteBrowserLocation: v })} disabled={p.busy || s.absoluteMode || !!p.status.absolute.error} />
             </Row>
@@ -526,13 +526,13 @@ function DnsPicker(props: { value: string; connected: boolean; onCommit: (v: str
           </span>
           {custom.trim() && result(custom.trim())}
         </label>
-      </div>
-      <div className="dns-foot">
-        <span className="hint">{testedConnected === null ? "" : testedConnected ? t("dnsTestedThrough") : t("dnsTestedDirect")}</span>
-        <button className="btn small" onClick={runTest} disabled={testing}>
-          {Icon.bolt()}
-          {t("dnsTest")}
-        </button>
+        <div className="dns-foot">
+          <span className="hint">{testedConnected === null ? t("dnsTestIdle") : testedConnected ? t("dnsTestedThrough") : t("dnsTestedDirect")}</span>
+          <button className="btn small" onClick={runTest} disabled={testing}>
+            {Icon.bolt()}
+            {t("dnsTest")}
+          </button>
+        </div>
       </div>
     </div>
   );
