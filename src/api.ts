@@ -82,7 +82,6 @@ export type Settings = {
   language: "en" | "fa";
   theme: "system" | "light" | "dark";
   alwaysOnTop: boolean;
-  minimizeToTray: boolean;
   /** The `phi2ray` console command. */
   console: boolean;
   /** Daily check for a new release, only while connected and through the connection. */
@@ -123,6 +122,9 @@ export type Session = {
   outages: Outage[];
   outageCount: number;
 };
+
+/** One finished connection in the 30-day usage log. Times are Unix ms. */
+export type UsageRecord = { profileId: string; name: string; startedAt: number; endedAt: number; up: number; down: number };
 
 /** A stretch when traffic stopped getting through until it came back by itself. Unix ms. */
 export type Outage = { startedAt: number; endedAt: number | null };
@@ -266,6 +268,8 @@ export const api = {
   about: () => backend.call<About>("about"),
   relaunchAsAdmin: () => backend.call<void>("relaunch_as_admin"),
   pingDns: (servers: string[]) => backend.call<(number | null)[]>("ping_dns", { servers }),
+  getUsage: () => backend.call<UsageRecord[]>("get_usage"),
+  clearUsage: () => backend.call<void>("clear_usage"),
   /** Through the connection when there is one; directly otherwise, since the user asked. */
   checkUpdate: () => backend.call<UpdateInfo>("check_update"),
   /** Downloads and verifies the update, then Phi2ray restarts as the new version. */

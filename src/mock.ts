@@ -1,6 +1,6 @@
 // Fake backend for designing the UI in a normal browser. Never touches the network.
 import { DEFAULT_SETTINGS } from "./defaults";
-import type { Backend, Group, Profile, Session, Settings } from "./api";
+import type { Backend, Group, Profile, Session, Settings, UsageRecord } from "./api";
 
 type Listener = (payload: unknown) => void;
 
@@ -42,6 +42,25 @@ let groups: Group[] = [
     },
   },
 ];
+// A month of made-up connections for the usage log: a few a day, mostly on the first servers.
+let usage: UsageRecord[] = (() => {
+  const day = 86_400_000;
+  // The last one is a server that has since been deleted.
+  const names = ["🇩🇪 Germany · Reality", "🇹🇷 Istanbul WS CDN", "🇳🇱 Amsterdam XHTTP", "🇸🇬 Singapore (old)"];
+  const records: UsageRecord[] = [];
+  for (let d = 29; d >= 0; d--) {
+    const count = (d * 7) % 4;
+    for (let i = 0; i < count; i++) {
+      const server = (d + i * 3) % names.length === 3 && i ? 3 : (d + i) % 3;
+      const endedAt = Date.now() - d * day - i * 3 * 3_600_000 - 600_000;
+      const minutes = 20 + ((d * 13 + i * 29) % 160);
+      const down = (40 + ((d * 37 + i * 53) % 900)) * 1_048_576;
+      records.push({ profileId: server === 3 ? "removed" : String(server + 1), name: names[server], startedAt: endedAt - minutes * 60_000, endedAt, up: Math.round(down / 9), down });
+    }
+  }
+  return records.sort((a, b) => a.endedAt - b.endedAt);
+})();
+
 let profiles: Profile[] = [
   make("🇩🇪 Germany · Reality", "vless", "tcp", "reality"),
   make("🇹🇷 Istanbul WS CDN", "vmess", "ws", "tls"),
@@ -265,6 +284,10 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
   quit_app: () => {
     session = null;
     location.reload();
+  },
+  get_usage: () => usage,
+  clear_usage: () => {
+    usage = [];
   },
   hide_window: () => {},
   minimize_window: () => {},

@@ -138,6 +138,7 @@ export const Icon = {
   ruler: () => svg(<path d="M4 16 16 4l4 4L8 20zM8 12l2 2M11 9l2 2M14 6l2 2" />),
   hash: () => svg(<path d="M5 9h15M4 15h15M10 3 8 21M16 3l-2 18" />),
   pulse: () => svg(<path d="M3 12h4l3-8 4 16 3-8h4" />),
+  chart: () => svg(<path d="M5 20v-8M10 20V5M15 20v-6M20 20V9" />),
   list: () => svg(<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" />),
   link: () => svg(<path d="M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-5.7-5.7l-1.4 1.4M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4" />),
   down: () => svg(<path d="M12 4v15M6 13l6 6 6-6" />, 14),
@@ -155,6 +156,8 @@ export const Icon = {
   chevronUp: () => svg(<path d="m6 15 6-6 6 6" />, 16),
   back: () => svg(<path d="M19 12H5M11 6l-6 6 6 6" />),
   minimize: () => svg(<path d="M6 12h12" />, 14),
+  /** Down into the tray: the window leaves the taskbar but Phi2ray keeps running. */
+  toTray: () => svg(<path d="M12 3v8M9 8l3 3 3-3M4 14h4l1.5 2.5h5L16 14h4M4 14v6h16v-6" />, 14),
   windowClose: () => svg(<path d="M7 7l10 10M17 7 7 17" />, 14),
   up: () => svg(<path d="M12 20V5M6 11l6-6 6 6" />, 14),
   server: () =>

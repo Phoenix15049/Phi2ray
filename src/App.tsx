@@ -57,7 +57,6 @@ const LIVE_SETTINGS: (keyof Settings)[] = [
   "language",
   "theme",
   "alwaysOnTop",
-  "minimizeToTray",
   "logLines",
   "console",
   "updateCheck",
@@ -114,6 +113,10 @@ export default function App() {
   const [dropOver, setDropOver] = useState(false);
   const [sheet, setSheet] = useState<SheetName>(null);
   const absoluteOpener = useRef<HTMLElement | null>(null);
+  // A click on another server while connected only asks; the last target stays for the closing animation.
+  const [switchTarget, setSwitchTarget] = useState<string | null>(null);
+  const shownSwitch = useRef<string | null>(null);
+  if (switchTarget) shownSwitch.current = switchTarget;
   const shell = useRef<HTMLDivElement>(null);
   const deck = useDeck(shell);
   const prefersDark = usePrefersDark();
@@ -414,6 +417,18 @@ export default function App() {
 
   const select = async (id: string) => {
     if (busy) return;
+    // While connected, a stray click must not drop the working connection: ask first.
+    if (live && session?.profileId !== id) {
+      setSwitchTarget(id);
+      return;
+    }
+    await saveSettings({ selected: id });
+  };
+
+  const confirmSwitch = async () => {
+    const id = switchTarget;
+    setSwitchTarget(null);
+    if (!id || busy) return;
     const saved = await saveSettings({ selected: id });
     if (saved && live && session?.profileId !== id) connect(id);
   };
@@ -779,6 +794,9 @@ export default function App() {
               {Icon.settings()}
             </button>
             <span className="title-gap" aria-hidden="true" />
+            <button className="window-btn" onClick={() => api.hideWindow().catch(() => {})} aria-label={t("minimizeToTray")} title={t("minimizeToTrayHint")}>
+              {Icon.toTray()}
+            </button>
             <button className="window-btn" onClick={() => api.minimizeWindow().catch(() => {})} aria-label={t("minimize")} title={t("minimize")}>
               {Icon.minimize()}
             </button>
@@ -1175,6 +1193,7 @@ export default function App() {
           <SettingsSheet
             settings={settings}
             status={status}
+            profiles={profiles}
             about={about}
             update={update}
             onUpdateFound={setUpdate}
@@ -1218,6 +1237,21 @@ export default function App() {
                 absoluteDialogBack();
                 void changeSettings({ absoluteMode: !absoluteDisable });
               }}>{absoluteAction}</button>
+            </div>
+          </Sheet>
+        </Presence>
+
+        <Presence show={!!switchTarget}>
+          <Sheet dialog title={t("switchTitle")} onClose={() => setSwitchTarget(null)}>
+            <p className="lead">
+              {t("switchText", {
+                from: profiles.find((p) => p.id === session?.profileId)?.name ?? "—",
+                to: profiles.find((p) => p.id === shownSwitch.current)?.name ?? "—",
+              })}
+            </p>
+            <div className="sheet-actions">
+              <button className="btn" onClick={() => setSwitchTarget(null)}>{t("cancel")}</button>
+              <button className="btn primary" disabled={busy} onClick={() => void confirmSwitch()}>{t("switchConfirm")}</button>
             </div>
           </Sheet>
         </Presence>

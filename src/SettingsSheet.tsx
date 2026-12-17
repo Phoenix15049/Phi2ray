@@ -1,7 +1,8 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { About, api, Mode, Settings, Status, UpdateInfo } from "./api";
+import { About, api, Mode, Profile, Settings, Status, UpdateInfo } from "./api";
 import { StringKey, T, useT } from "./i18n";
 import { Icon, revealInStrip, Segmented, Sheet, Switch } from "./ui";
+import { UsagePanel } from "./UsagePanel";
 import windowsTimeZones from "../src-tauri/src/windows-time-zones.json";
 
 export const modeOptions = (t: T): { id: Mode; label: string; hint: string }[] => [
@@ -32,6 +33,7 @@ const LOG_LINES = [100, 500, 1000, 2000, 5000];
 type Props = {
   settings: Settings;
   status: Status;
+  profiles: Profile[];
   about: About | null;
   update: UpdateInfo | null;
   onUpdateFound: (info: UpdateInfo) => void;
@@ -55,6 +57,7 @@ const SECTIONS: { key: StringKey; icon: () => ReactNode }[] = [
   { key: "dns", icon: Icon.globe },
   { key: "vpnAdapter", icon: Icon.chip },
   { key: "localProxy", icon: Icon.hash },
+  { key: "usageSection", icon: Icon.chart },
   { key: "diagnostics", icon: Icon.pulse },
   { key: "consoleSection", icon: Icon.terminal },
   { key: "about", icon: Icon.info },
@@ -209,9 +212,6 @@ export function SettingsSheet(p: Props) {
           </Row>
           <Row icon={Icon.pin()} title={t("alwaysOnTop")} hint={t("alwaysOnTopHint")}>
             <Switch checked={s.alwaysOnTop} onChange={(v) => p.onChange({ alwaysOnTop: v })} label={t("alwaysOnTop")} />
-          </Row>
-          <Row icon={Icon.tray()} title={t("minimizeToTray")} hint={t("minimizeToTrayHint")}>
-            <Switch checked={s.minimizeToTray} onChange={(v) => p.onChange({ minimizeToTray: v })} label={t("minimizeToTray")} />
           </Row>
         </Group>
       </Section>
@@ -381,6 +381,10 @@ export function SettingsSheet(p: Props) {
             </>
           )}
         </Group>
+      </Section>
+
+      <Section id="usageSection">
+        <UsagePanel session={p.status.session} profiles={p.profiles} language={s.language} />
       </Section>
 
       <Section id="diagnostics">

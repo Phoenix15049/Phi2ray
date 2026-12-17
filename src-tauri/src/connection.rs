@@ -177,6 +177,9 @@ pub struct Link {
     server_address: String,
     server_port: u16,
     server_ip: Option<IpAddr>,
+    /// When the user's connection began. Unlike `session.started_at` it survives automatic
+    /// restarts, so the usage log sees one connection.
+    connected_at: u64,
 }
 
 pub(crate) struct ConfirmedServer {
@@ -484,7 +487,7 @@ fn connect_locked(app: &AppHandle, state: &AppState, id: &str) -> Result<Session
     state.generation.fetch_add(1, Ordering::SeqCst);
     restore_proxy(state);
     state.core.lock().unwrap().stop();
-    *state.link.lock().unwrap() = None;
+    end_link(state);
 
     let mut result = start(state, &profile, &settings, &original_address, server_ip, &profile_key);
     if let Err(e) = &result {
@@ -627,6 +630,7 @@ fn start(
         server_address: original_address.to_string(),
         server_port: profile.port,
         server_ip,
+        connected_at: now_ms(),
     })
 }
 
@@ -785,7 +789,28 @@ pub(crate) fn teardown(state: &AppState) {
     state.generation.fetch_add(1, Ordering::SeqCst);
     restore_proxy(state);
     state.core.lock().unwrap().stop();
-    *state.link.lock().unwrap() = None;
+    end_link(state);
+}
+
+/// Clears the running link and adds what went through it to the usage log. Saving is best
+/// effort: if it fails the record still stays in memory and goes out with the next save.
+fn end_link(state: &AppState) {
+    let Some(link) = state.link.lock().unwrap().take() else { return };
+    let traffic = link.session.traffic;
+    let mut store = state.store.lock().unwrap();
+    let name = store.profiles.iter().find(|p| p.id == link.session.profile_id)
+        .map_or_else(|| link.profile.name.clone(), |p| p.name.clone());
+    let record = crate::usage::UsageRecord {
+        profile_id: link.session.profile_id.clone(),
+        name,
+        started_at: link.connected_at,
+        ended_at: now_ms(),
+        up: traffic.up_total,
+        down: traffic.down_total,
+    };
+    if crate::usage::add(&mut store.usage, record) && !store.locked {
+        let _ = store.save(&state.paths.store);
+    }
 }
 
 /// Applies a kill switch change right away. The settings caller holds `state.switching`.
@@ -1060,11 +1085,12 @@ fn supervise(app: AppHandle, generation: u64) {
 
 /// Withdraw dependent routes before replacing Xray and rotate private endpoints on recovery.
 fn restart(state: &AppState) -> Result<(), String> {
-    let (profile, mut settings, address, ip, reconnects, profile_key, outages, outage_count) = {
+    let (profile, mut settings, address, ip, reconnects, profile_key, outages, outage_count, connected_at, traffic) = {
         let link = state.link.lock().unwrap();
         let link = link.as_ref().ok_or("Not connected.")?;
         (link.profile.clone(), link.settings.clone(), link.server_address.clone(), link.server_ip,
-            link.session.reconnects, link.profile_key.clone(), link.session.outages.clone(), link.session.outage_count)
+            link.session.reconnects, link.profile_key.clone(), link.session.outages.clone(), link.session.outage_count,
+            link.connected_at, link.session.traffic)
     };
     {
         let store = state.store.lock().unwrap();
@@ -1092,6 +1118,9 @@ fn restart(state: &AppState) -> Result<(), String> {
             // The same connection to the user: its drop history goes on.
             link.session.outages = outages;
             link.session.outage_count = outage_count;
+            // Totals so far, until the next sample (the meter keeps them across xray restarts).
+            link.session.traffic = Traffic { up_speed: 0, down_speed: 0, ..traffic };
+            link.connected_at = connected_at;
             *state.link.lock().unwrap() = Some(link);
             Ok(())
         }

@@ -105,7 +105,6 @@ pub struct Settings {
     /// "system", "light" or "dark".
     pub theme: String,
     pub always_on_top: bool,
-    pub minimize_to_tray: bool,
 
     /// The `phi2ray` console command: on PATH, and the running app takes its commands.
     pub console: bool,
@@ -146,7 +145,6 @@ impl Default for Settings {
             theme: "system".into(),
             always_on_top: false,
             // Some Linux desktops show no tray icons, and a hidden window would seem lost there.
-            minimize_to_tray: cfg!(windows),
             console: false,
             update_check: true,
         }
@@ -233,6 +231,8 @@ pub struct Store {
     pub resolved: std::collections::HashMap<String, std::net::IpAddr>,
     /// When each address in `resolved` was last resolved (Unix seconds).
     pub resolved_at: std::collections::HashMap<String, u64>,
+    /// One entry per finished connection over the last 30 days (`usage.rs`).
+    pub usage: Vec<crate::usage::UsageRecord>,
     /// The saved store exists but its key can't be reached, so nothing may overwrite it.
     #[serde(skip)]
     pub locked: bool,

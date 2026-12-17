@@ -31,6 +31,7 @@ mod subscription;
 mod tray;
 mod tun;
 mod update;
+mod usage;
 mod xray;
 mod zip_import;
 
@@ -745,8 +746,10 @@ fn hide_window(app: AppHandle) {
     }
 }
 
-/// The title bar is drawn by the window itself, so its buttons come here. Minimizing still goes
-/// to the tray through the window event below.
+/// The title bar is drawn by the window itself, so its buttons come here. Minimize keeps the
+/// window on the taskbar; the tray button next to it calls `hide_window`. Hiding used to follow
+/// a minimize through the resize event, which Windows doesn't always report as minimized, so the
+/// same click sometimes went to the taskbar and sometimes to the tray.
 #[tauri::command]
 fn minimize_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -1044,6 +1047,25 @@ fn windowed_tests_refill_a_slot_as_soon_as_it_frees() {
     assert_eq!(finished.last(), Some(&0));
 }
 
+// ---------- Usage log ----------
+
+/// Finished connections of the last 30 days, oldest first. The running one isn't included; the
+/// window adds it from the status it already has.
+#[tauri::command]
+fn get_usage(state: State<AppState>) -> Vec<usage::UsageRecord> {
+    let mut store = state.store.lock().unwrap();
+    usage::prune(&mut store.usage, now_ms());
+    store.usage.clone()
+}
+
+#[tauri::command]
+fn clear_usage(state: State<AppState>) -> Result<(), String> {
+    edit_library(&state, |store| {
+        store.usage.clear();
+        Ok(())
+    })
+}
+
 #[tauri::command]
 async fn about(app: AppHandle) -> Result<AboutInfo, String> {
     let version = app.package_info().version.to_string();
@@ -1295,12 +1317,6 @@ pub fn run() {
                 api.prevent_close();
                 tray::request_quit(window.app_handle());
             }
-            WindowEvent::Resized(_) => {
-                let to_tray = window.app_handle().state::<AppState>().store.lock().unwrap().settings.minimize_to_tray;
-                if to_tray && window.is_minimized().unwrap_or(false) {
-                    let _ = window.hide();
-                }
-            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -1332,6 +1348,8 @@ pub fn run() {
             about,
             relaunch_as_admin,
             ping_dns,
+            get_usage,
+            clear_usage,
             check_update,
             install_update,
             quit_app,
