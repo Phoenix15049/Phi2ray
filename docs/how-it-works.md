@@ -199,6 +199,7 @@ src-tauri/src/
   update.rs               the update check and the verified Windows update
   subscription.rs         downloading and merging subscriptions
   netinfo.rs              the connection info lookup
+  linecheck.rs            the same page while disconnected: latency, jitter and loss of your own line
   platform.rs             what differs between systems (Linux: the *_linux.rs files)
   helper.rs               the app's end of the Linux helper
   helper_protocol.rs      what both ends agree on, including the nftables rules

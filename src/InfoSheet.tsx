@@ -47,7 +47,7 @@ const pick = (geo: Geo[], key: "asn" | "org") => geo.find((g) => g[key])?.[key] 
 
 type Route = "direct" | "sameNetwork" | "cdn" | "relay" | "private" | "unknown";
 
-export function InfoSheet(props: { connected: boolean; absolute: boolean; language: string; onClose: () => void; onCopy: (text: string) => void }) {
+export function InfoSheet(props: { absolute: boolean; language: string; onClose: () => void; onCopy: (text: string) => void }) {
   const t = useT();
   const [info, setInfo] = useState<ConnectionInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +55,6 @@ export function InfoSheet(props: { connected: boolean; absolute: boolean; langua
 
   // Looked up only when opened or refreshed: it asks outside services, so never in the background.
   const load = useCallback(() => {
-    if (!props.connected) return;
     setLoading(true);
     setError(null);
     api
@@ -63,13 +62,12 @@ export function InfoSheet(props: { connected: boolean; absolute: boolean; langua
       .then(setInfo)
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
-  }, [props.connected]);
+  }, []);
   useEffect(load, [load]);
 
   const country = (code: string | null) => (code ? countryName(code, props.language) : t("unknown"));
 
   const body = () => {
-    if (!props.connected) return <p className="lead">{t("infoNotConnected")}</p>;
     if (!info) {
       return error ? <div className="alert danger">{error}</div> : <p className="lead info-loading">{t("infoLooking")}</p>;
     }
@@ -205,13 +203,11 @@ export function InfoSheet(props: { connected: boolean; absolute: boolean; langua
       title={t("connectionInfo")}
       onClose={props.onClose}
       actions={
-        props.connected && (
-          <div className="head-actions">
-            <button className={`icon-btn ${loading ? "spinning" : ""}`} onClick={load} disabled={loading} aria-label={t("checkAgain")} title={t("checkAgain")}>
-              {Icon.refresh()}
-            </button>
-          </div>
-        )
+        <div className="head-actions">
+          <button className={`icon-btn ${loading ? "spinning" : ""}`} onClick={load} disabled={loading} aria-label={t("checkAgain")} title={t("checkAgain")}>
+            {Icon.refresh()}
+          </button>
+        </div>
       }
     >
       {body()}

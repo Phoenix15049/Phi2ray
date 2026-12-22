@@ -41,6 +41,11 @@ Phi2ray only contacts other systems for the things below.
   risk score, IPQuery's score is used for the same exit IP, with an explicit lookup if its first
   answer reported a different exit. IPv4 exits are also checked against public DNS blocklists
   (Barracuda, blocklist.de, DroneBL, SpamCop and s5h) through Cloudflare's encrypted DNS.
+- **Connection info while disconnected: Cloudflare, Google, Quad9 and ipapi.co.** Opening this page
+  without a connection checks your own line, so these requests go out directly and show your real
+  IP. Phi2ray opens 20 short connections to each of `1.1.1.1`, `8.8.8.8` and `9.9.9.9` to measure
+  latency and loss, and asks Cloudflare and ipapi.co (or IPQuery, if that fails) for your address
+  and provider. It never happens on its own, or while traffic is blocked or Absolute is on.
 - **Absolute mode: Cloudflare and ipapi.co.** Through the VPN, Cloudflare reports the IPv4 exit
   and ipapi.co estimates its timezone. The check runs at connection setup and periodically
   while Absolute is active. A manual timezone skips the ipapi.co request.

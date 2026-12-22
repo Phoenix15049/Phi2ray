@@ -73,6 +73,9 @@ pub struct Session {
     pub socks_pass: String,
     /// Unix time in milliseconds.
     pub started_at: u64,
+    /// When the user's connection began. Unlike `started_at` it survives automatic restarts, so
+    /// the usage log sees one connection.
+    pub connected_at: u64,
     pub state: LinkState,
     pub health: Option<Health>,
     pub exit: Option<ExitInfo>,
@@ -100,15 +103,24 @@ pub struct Outage {
 const MAX_OUTAGES: usize = 50;
 
 impl Session {
-    /// Starts an outage unless one is already open.
-    fn begin_outage(&mut self, now: u64) {
+    /// Starts an outage unless one is already open. Returns whether it did.
+    fn begin_outage(&mut self, now: u64) -> bool {
         if self.outages.last().is_some_and(|o| o.ended_at.is_none()) {
-            return;
+            return false;
         }
         self.outage_count = self.outage_count.saturating_add(1);
         self.outages.push(Outage { started_at: now, ended_at: None });
         if self.outages.len() > MAX_OUTAGES {
             self.outages.remove(0);
+        }
+        true
+    }
+
+    /// Takes back an open outage that turned out not to be one.
+    fn dismiss_outage(&mut self) {
+        if self.outages.last().is_some_and(|o| o.ended_at.is_none()) {
+            self.outages.pop();
+            self.outage_count = self.outage_count.saturating_sub(1);
         }
     }
 
@@ -177,9 +189,6 @@ pub struct Link {
     server_address: String,
     server_port: u16,
     server_ip: Option<IpAddr>,
-    /// When the user's connection began. Unlike `session.started_at` it survives automatic
-    /// restarts, so the usage log sees one connection.
-    connected_at: u64,
 }
 
 pub(crate) struct ConfirmedServer {
@@ -544,6 +553,7 @@ fn start(
     } else {
         random_ports()?
     };
+    let now = now_ms();
     let session = Session {
         profile_id: profile.id.clone(),
         mode: settings.mode,
@@ -551,7 +561,8 @@ fn start(
         http_port,
         socks_user: random_string(12),
         socks_pass: random_string(24),
-        started_at: now_ms(),
+        started_at: now,
+        connected_at: now,
         state: LinkState::Connected,
         health: None,
         exit: None,
@@ -630,7 +641,6 @@ fn start(
         server_address: original_address.to_string(),
         server_port: profile.port,
         server_ip,
-        connected_at: now_ms(),
     })
 }
 
@@ -803,7 +813,7 @@ fn end_link(state: &AppState) {
     let record = crate::usage::UsageRecord {
         profile_id: link.session.profile_id.clone(),
         name,
-        started_at: link.connected_at,
+        started_at: link.session.connected_at,
         ended_at: now_ms(),
         up: traffic.up_total,
         down: traffic.down_total,
@@ -877,7 +887,6 @@ fn supervise(app: AppHandle, generation: u64) {
     let mut failures = 0u32;
     let mut backoff = Duration::from_secs(1);
     let mut next_check = Instant::now() + Duration::from_secs(2);
-    let mut need_exit_info = true;
     let mut meter = TrafficMeter::default();
     let mut traffic_warned = false;
     let mut next_absolute_check = Instant::now() + Duration::from_secs(60);
@@ -886,6 +895,11 @@ fn supervise(app: AppHandle, generation: u64) {
     let mut ever_healthy = false;
     // Logged once per stretch in which only the test URL fails.
     let mut test_url_only = false;
+    // When the current run of failed checks began.
+    let mut failing_since = 0u64;
+    // The session's reconnect count when a failed check opened an outage. Only that outage can be
+    // taken back, and only while nothing was restarted since.
+    let mut suspected: Option<u32> = None;
     // Restarts in a row that didn't bring traffic back.
     let mut fruitless_restarts = 0u32;
 
@@ -914,7 +928,6 @@ fn supervise(app: AppHandle, generation: u64) {
                     if let Err(error) = restart(&state) {
                         log(&state, format!("[app] Could not restore the protected connection: {error}"));
                     }
-                    need_exit_info = true;
                     continue;
                 }
             }
@@ -944,7 +957,6 @@ fn supervise(app: AppHandle, generation: u64) {
                     log(&state, format!("[app] {part} restarted"));
                     backoff = Duration::from_secs(1);
                     next_check = Instant::now() + Duration::from_secs(2);
-                    need_exit_info = true;
                 }
                 Err(e) => {
                     log(&state, format!("[app] Restart failed, retrying in {}s: {e}", backoff.as_secs()));
@@ -986,7 +998,11 @@ fn supervise(app: AppHandle, generation: u64) {
                     Err(e) => {
                         log(&state, format!("[absolute] {e}"));
                         set_state(&state, LinkState::Reconnecting);
-                        if let Err(e) = restart(&state) { log(&state, format!("[absolute] Revalidation failed: {e}")); }
+                        match restart(&state) {
+                            // Checked soon, so the window gets the exit's address back.
+                            Ok(()) => next_check = Instant::now() + Duration::from_secs(2),
+                            Err(e) => log(&state, format!("[absolute] Revalidation failed: {e}")),
+                        }
                     }
                 }
             }
@@ -995,11 +1011,11 @@ fn supervise(app: AppHandle, generation: u64) {
         if Instant::now() < next_check {
             continue;
         }
-        let Some((via, url)) = state.link.lock().unwrap().as_ref().map(|l| (l.probe_proxy.clone(), l.test_url.clone())) else {
-            return;
-        };
+        // Every restart, whoever asked for it, begins a session without exit info.
+        let Some((via, url, needs_exit)) = state.link.lock().unwrap().as_ref()
+            .map(|l| (l.probe_proxy.clone(), l.test_url.clone(), l.session.exit.is_none())) else { return };
         let ms = probe::check(&url, &via);
-        let exit = if ms.is_some() && need_exit_info { probe::exit_info(&via) } else { None };
+        let exit = if ms.is_some() && needs_exit { probe::exit_info(&via) } else { None };
         if !current() {
             return;
         }
@@ -1015,7 +1031,6 @@ fn supervise(app: AppHandle, generation: u64) {
                 let remembered = remember_server(&state, link, exit.is_some() || is_https_probe(&url));
                 if exit.is_some() {
                     link.session.exit = exit;
-                    need_exit_info = false;
                 }
                 remembered
             } else { None }
@@ -1029,6 +1044,7 @@ fn supervise(app: AppHandle, generation: u64) {
                 log(&state, "[app] Traffic is getting through again");
             }
             failures = 0;
+            suspected = None;
             fruitless_restarts = 0;
             next_check = Instant::now() + HEALTHY_INTERVAL;
             continue;
@@ -1036,10 +1052,15 @@ fn supervise(app: AppHandle, generation: u64) {
         failures += 1;
         next_check = Instant::now() + UNHEALTHY_INTERVAL;
         if failures == 1 {
-            log(&state, "[app] Health check failed");
-            if ever_healthy {
-                if let Some(link) = state.link.lock().unwrap().as_mut() {
-                    link.session.begin_outage(now_ms());
+            failing_since = now_ms();
+            // Already known to be the test URL's own trouble: no drop unless the second target
+            // stops answering too.
+            if !test_url_only {
+                log(&state, "[app] Health check failed");
+                if ever_healthy {
+                    if let Some(link) = state.link.lock().unwrap().as_mut() {
+                        suspected = link.session.begin_outage(failing_since).then_some(link.session.reconnects);
+                    }
                 }
             }
         }
@@ -1055,9 +1076,13 @@ fn supervise(app: AppHandle, generation: u64) {
                     log(&state, "[app] The test URL doesn't answer, but traffic gets through. Xray keeps running.");
                     test_url_only = true;
                 }
-                // Not a drop after all.
                 if let Some(link) = state.link.lock().unwrap().as_mut() {
-                    link.session.end_outage(now_ms());
+                    if suspected.take() == Some(link.session.reconnects) {
+                        // Not a drop after all.
+                        link.session.dismiss_outage();
+                    } else {
+                        link.session.end_outage(now_ms());
+                    }
                 }
                 failures = 0;
                 continue;
@@ -1067,15 +1092,19 @@ fn supervise(app: AppHandle, generation: u64) {
             if !current() {
                 return;
             }
+            test_url_only = false;
+            suspected = None;
+            if let Some(link) = state.link.lock().unwrap().as_mut() {
+                link.session.begin_outage(failing_since);
+            }
             set_state(&state, LinkState::Reconnecting);
             if fruitless_restarts == 0 {
                 log(&state, format!("[app] No traffic for {failures} checks, restarting Xray"));
             } else {
                 log(&state, format!("[app] Still no traffic: the server may be down or blocked. Restarting Xray again ({})", fruitless_restarts + 1));
             }
-            match restart(&state) {
-                Ok(()) => need_exit_info = true,
-                Err(e) => log(&state, format!("[app] Restart failed: {e}")),
+            if let Err(e) = restart(&state) {
+                log(&state, format!("[app] Restart failed: {e}"));
             }
             failures = 0;
             fruitless_restarts += 1;
@@ -1090,7 +1119,7 @@ fn restart(state: &AppState) -> Result<(), String> {
         let link = link.as_ref().ok_or("Not connected.")?;
         (link.profile.clone(), link.settings.clone(), link.server_address.clone(), link.server_ip,
             link.session.reconnects, link.profile_key.clone(), link.session.outages.clone(), link.session.outage_count,
-            link.connected_at, link.session.traffic)
+            link.session.connected_at, link.session.traffic)
     };
     {
         let store = state.store.lock().unwrap();
@@ -1120,7 +1149,7 @@ fn restart(state: &AppState) -> Result<(), String> {
             link.session.outage_count = outage_count;
             // Totals so far, until the next sample (the meter keeps them across xray restarts).
             link.session.traffic = Traffic { up_speed: 0, down_speed: 0, ..traffic };
-            link.connected_at = connected_at;
+            link.session.connected_at = connected_at;
             *state.link.lock().unwrap() = Some(link);
             Ok(())
         }
@@ -1427,7 +1456,7 @@ mod tests {
     fn session() -> Session {
         Session {
             profile_id: "p".into(), mode: Mode::Tun, socks_port: 1, http_port: 2, socks_user: String::new(),
-            socks_pass: String::new(), started_at: 0, state: LinkState::Connected, health: None, exit: None,
+            socks_pass: String::new(), started_at: 0, connected_at: 0, state: LinkState::Connected, health: None, exit: None,
             reconnects: 0, kill_switch: true, traffic: Traffic::default(), outages: Vec::new(), outage_count: 0,
         }
     }
@@ -1446,6 +1475,20 @@ mod tests {
         s.begin_outage(5_000);
         assert_eq!(s.outage_count, 2);
         assert_eq!(s.outages[1].ended_at, None);
+    }
+
+    #[test]
+    fn a_false_alarm_leaves_no_drop_behind() {
+        let mut s = session();
+        assert!(s.begin_outage(1_000));
+        s.end_outage(2_000);
+        assert!(s.begin_outage(3_000));
+        assert!(!s.begin_outage(3_500));
+        s.dismiss_outage();
+        assert_eq!((s.outage_count, s.outages.as_slice()), (1, [Outage { started_at: 1_000, ended_at: Some(2_000) }].as_slice()));
+        // A drop that is over is never taken back.
+        s.dismiss_outage();
+        assert_eq!((s.outage_count, s.outages.len()), (1, 1));
     }
 
     #[test]

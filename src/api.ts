@@ -112,6 +112,8 @@ export type Session = {
   socksPort: number;
   httpPort: number;
   startedAt: number;
+  /** When the user connected; automatic restarts don't change it, unlike `startedAt`. */
+  connectedAt: number;
   state: "connected" | "reconnecting";
   health: Health | null;
   exit: { ip: string; country: string | null } | null;
@@ -204,6 +206,23 @@ export type ConnectionInfo = {
   checkedAt: number;
 };
 
+/** The PC's own connection, checked directly and only while disconnected. Times in ms. */
+export type LineReport = {
+  ip: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  asn: string | null;
+  org: string | null;
+  latency: number | null;
+  jitter: number | null;
+  /** Percent, estimated from short connection attempts. */
+  loss: number | null;
+  /** `latency` is null when a target never answered. */
+  targets: { name: string; latency: number | null; sent: number; lost: number }[];
+  checkedAt: number;
+};
+
 export type LogPage = { lines: string[]; next: number; kept: number };
 export type DelayResult = { id: string; ms: number | null };
 export type SubscriptionResult = { groupId: string; count: number; skipped: number };
@@ -258,6 +277,7 @@ export const api = {
   status: () => backend.call<Status>("status"),
   checkConnection: () => backend.call<Health>("check_connection"),
   connectionInfo: () => backend.call<ConnectionInfo>("connection_info"),
+  checkLine: () => backend.call<LineReport>("check_line"),
   /** The SOCKS link including its password; fetched only when the user copies it. */
   socksUrl: () => backend.call<string>("socks_url"),
   httpUrl: () => backend.call<string>("http_url"),

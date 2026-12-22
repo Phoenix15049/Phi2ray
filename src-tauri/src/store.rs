@@ -144,7 +144,6 @@ impl Default for Settings {
             language: "en".into(),
             theme: "system".into(),
             always_on_top: false,
-            // Some Linux desktops show no tray icons, and a hidden window would seem lost there.
             console: false,
             update_check: true,
         }

@@ -1,5 +1,5 @@
 //! System tray icon: shows the connection state and offers connect/disconnect,
-//! open and quit. Minimizing the window hides it here.
+//! open and quit. The title bar's tray button hides the window here.
 //!
 //! A small dot on the icon tells the state at a glance: blue when connected, orange while
 //! reconnecting or when traffic isn't getting through, red while the kill switch holds the

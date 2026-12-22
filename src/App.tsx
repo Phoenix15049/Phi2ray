@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from "./defaults";
 import { AddKind, AddSheet, GroupSheet, LibraryAction, LibraryDialog, looksLikeSubscription } from "./GroupSheets";
 import { I18n, makeT, StringKey } from "./i18n";
 import { InfoSheet } from "./InfoSheet";
+import { LineSheet } from "./LineSheet";
 import { LibraryMenu, MenuAction } from "./LibraryMenu";
 import { useReorder } from "./reorder";
 import { canDropImport, importFileError, looksLikeOpenNpv, looksLikeOpenvpn, readDroppedImport } from "./dropImport";
@@ -1223,8 +1224,12 @@ export default function App() {
         </Presence>
 
         <Presence show={sheet === "info"}>
-          <InfoSheet key={session ? `${session.profileId}-${session.startedAt}-${session.reconnects}` : "offline"}
-            connected={!!session} absolute={settings.absoluteMode} language={settings.language} onClose={() => setSheet(null)} onCopy={copy} />
+          {session ? (
+            <InfoSheet key={`${session.profileId}-${session.startedAt}-${session.reconnects}`}
+              absolute={settings.absoluteMode} language={settings.language} onClose={() => setSheet(null)} onCopy={copy} />
+          ) : (
+            <LineSheet blocked={status.blocked || settings.absoluteMode} language={settings.language} onClose={() => setSheet(null)} onCopy={copy} />
+          )}
         </Presence>
 
         <Presence show={absoluteDialog}>

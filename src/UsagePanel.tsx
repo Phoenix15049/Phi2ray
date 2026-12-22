@@ -43,7 +43,7 @@ export function UsagePanel(props: { session: Session | null; profiles: Profile[]
     const list = records ?? [];
     if (!session || session.traffic.upTotal + session.traffic.downTotal === 0) return list;
     const name = props.profiles.find((p) => p.id === session.profileId)?.name ?? "—";
-    return [...list, { profileId: session.profileId, name, startedAt: session.startedAt, endedAt: now, up: session.traffic.upTotal, down: session.traffic.downTotal }];
+    return [...list, { profileId: session.profileId, name, startedAt: session.connectedAt, endedAt: now, up: session.traffic.upTotal, down: session.traffic.downTotal }];
   }, [records, session, props.profiles, now]);
 
   const span = Number(days);

@@ -2606,6 +2606,15 @@ select {
   margin-bottom: 22px;
   animation: rise 0.45s var(--glide) both;
 }
+.info-kicker {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.line-metrics .quality-metric span {
+  min-height: 0;
+}
 .info-hero-top {
   display: flex;
   align-items: baseline;
@@ -2910,6 +2919,8 @@ select {
 .quality-threat[data-tone] { color: var(--text-2); }
 .quality-threat[data-tone="ok"] { border-inline-start-color: var(--ok); }
 .quality-threat[data-tone="ok"] strong { color: var(--ok); }
+.quality-threat[data-tone="warn"] { border-inline-start-color: var(--warn); }
+.quality-threat[data-tone="warn"] strong { color: var(--warn); }
 .quality-threat[data-tone="bad"] { border-inline-start-color: var(--bad); }
 .quality-threat[data-tone="bad"] strong { color: var(--bad); }
 .quality-evidence { grid-column: 1 / -1; line-height: 1.45; }

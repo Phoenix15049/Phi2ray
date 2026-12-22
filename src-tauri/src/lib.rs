@@ -19,6 +19,7 @@ mod helper;
 #[allow(dead_code)]
 mod helper_protocol;
 mod ipc;
+mod linecheck;
 mod netinfo;
 mod bridge;
 mod parser;
@@ -919,6 +920,38 @@ async fn connection_info(app: AppHandle) -> Result<netinfo::Report, String> {
     Ok(report)
 }
 
+/// The PC's own connection, checked directly and only while nothing is connected or blocked.
+///
+/// Unlike `with_connection_route` this doesn't hold `switching`: the check takes seconds, and
+/// pressing connect must never wait for it. It is dropped as soon as a change begins instead.
+#[tauri::command]
+async fn check_line(app: AppHandle) -> Result<linecheck::Report, String> {
+    const BUSY: &str = "The connection is changing. Try again in a moment.";
+    // Opening the page again replaces a check that is still running.
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let run = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = blocking(app.clone(), |_, state| {
+        let _idle = state.switching.try_lock().map_err(|_| BUSY.to_string())?;
+        match proxy_port(state)? {
+            Some(_) => Err(BUSY.to_string()),
+            None => Ok(state.generation.load(Ordering::SeqCst)),
+        }
+    }).await??;
+    let mut check = tauri::async_runtime::spawn(linecheck::run());
+    loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut check).await {
+            return done.map_err(|e| e.to_string())?;
+        }
+        let state = app.state::<AppState>();
+        if LATEST.load(Ordering::SeqCst) != run || state.generation.load(Ordering::SeqCst) != generation
+            || state.switching.try_lock().is_err()
+        {
+            check.abort();
+            return Err(BUSY.into());
+        }
+    }
+}
+
 /// Only the lines the window hasn't seen yet; see `LogBuf::page`.
 #[tauri::command]
 fn get_logs(state: State<AppState>, since: Option<u64>) -> xray::LogPage {
@@ -1339,6 +1372,7 @@ pub fn run() {
             status,
             check_connection,
             connection_info,
+            check_line,
             socks_url,
             http_url,
             open_link,

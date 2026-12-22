@@ -287,7 +287,10 @@ as-is.
   sort a group by delay.
 - **Subscriptions** that refresh by themselves and show remaining data and days.
 - **Connection info** (the globe): geolocation from several databases, Cloudflare's exit report,
-  IP reputation and blocklists, all looked up through your server.
+  IP reputation and blocklists, all looked up through your server. While disconnected it shows your
+  own connection instead: IP, provider, latency, jitter and rough packet loss.
+- **Usage log** (Settings): 30 days of connections with time and data per server, kept only on your
+  computer.
 - **Updates**: a quiet daily check through your server; one-click verified update on Windows.
 - The two rays on the main screen are your download and upload, moving with your real traffic.
 - A tray icon, dark and light themes, and a full Persian interface.
@@ -459,7 +462,8 @@ bare window manager, start one yourself, such as `lxpolkit`.
 
 **Linux: I can't see the tray icon.**
 GNOME hides tray icons unless you add the AppIndicator extension, which Ubuntu has by default.
-That's why *Minimize to tray* starts off on Linux.
+Without it, use the normal minimize button: the tray button next to it hides the window with no icon
+to bring it back. If that happened, start Phi2ray again and the running window returns.
 
 **Linux: System proxy mode says my desktop isn't supported.**
 It works on GNOME, KDE and desktops built on their settings. Use VPN mode elsewhere.

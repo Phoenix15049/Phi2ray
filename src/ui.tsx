@@ -157,7 +157,15 @@ export const Icon = {
   back: () => svg(<path d="M19 12H5M11 6l-6 6 6 6" />),
   minimize: () => svg(<path d="M6 12h12" />, 14),
   /** Down into the tray: the window leaves the taskbar but Phi2ray keeps running. */
-  toTray: () => svg(<path d="M12 3v8M9 8l3 3 3-3M4 14h4l1.5 2.5h5L16 14h4M4 14v6h16v-6" />, 14),
+  toTray: () =>
+    svg(
+      <>
+        <path d="M4 12V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" />
+        <rect x="4" y="15" width="5" height="5" rx="1" />
+        <path d="M16 8l-4.5 4.5M11.5 8.5v4h4" />
+      </>,
+      16,
+    ),
   windowClose: () => svg(<path d="M7 7l10 10M17 7 7 17" />, 14),
   up: () => svg(<path d="M12 20V5M6 11l6-6 6 6" />, 14),
   server: () =>

@@ -3,7 +3,8 @@
 //! the connection enters (the server address xray dials). When the entry and exit differ,
 //! traffic passes through at least one intermediate hop (a relay or a CDN).
 //!
-//! Every request goes through the server, so none of these services sees the real IP.
+//! Every request of `lookup` goes through the server, so none of these services sees the real
+//! IP. `direct_client` and `own_place` are for `linecheck`, which looks at the PC's own line.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -341,7 +342,29 @@ fn geo_result(source: Source, ip: Option<IpAddr>, result: Result<&Value, String>
     }
 }
 
-async fn trace(client: &reqwest::Client) -> Option<Trace> {
+/// For requests outside any connection. It doesn't say which app is asking.
+pub(crate) fn direct_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// This PC's address, place and provider. The second service is asked only if the first fails.
+pub(crate) async fn own_place(client: &reqwest::Client) -> Option<Geo> {
+    for source in [Source::IpApi, Source::IpQuery] {
+        let found = geo(client, source, None).await;
+        if found.ip.is_some() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub(crate) async fn trace(client: &reqwest::Client) -> Option<Trace> {
     parse_trace(&get(client, TRACE_URL).await.ok()?)
 }
 

@@ -92,6 +92,7 @@ let session: Session | null =
         socksPort: 49731,
         httpPort: 50212,
         startedAt: Date.now() - 754_000,
+        connectedAt: Date.now() - 754_000,
         state: params.get("demo") === "reconnecting" ? "reconnecting" : "connected",
         health: { ok: params.get("demo") !== "nointernet", ms: params.get("demo") === "nointernet" ? null : 184, checkedAt: Date.now() },
         exit: { ip: "203.0.113.24", country: "DE" },
@@ -249,6 +250,7 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
       socksPort: settings.fixedPorts ? settings.socksPort : port(),
       httpPort: settings.fixedPorts ? settings.httpPort : port(),
       startedAt: Date.now(),
+      connectedAt: Date.now(),
       state: "connected",
       health: null,
       exit: null,
@@ -355,6 +357,24 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
       },
       checkedAt: Date.now(),
     };
+  },
+  // ?line=fair|poor|none previews the other verdicts.
+  check_line: async () => {
+    await wait(1300);
+    if (session) throw "The connection is changing. Try again in a moment.";
+    const own = { ip: "198.51.100.42", country: "IR", region: "Tehran", city: "Tehran", asn: "AS64502", org: "Example Broadband", checkedAt: Date.now() };
+    const row = (name: string, latency: number | null, lost: number) => ({ name, latency, sent: 20, lost: latency === null ? 20 : lost });
+    switch (params.get("line")) {
+      case "fair":
+        return { ...own, latency: 164, jitter: 22, loss: 2.5, targets: [row("Cloudflare", null, 20), row("Google", 164, 1), row("Quad9", 181, 0)] };
+      case "poor":
+        return { ...own, latency: 412, jitter: 96, loss: 12.5, targets: [row("Cloudflare", 412, 2), row("Google", 455, 3), row("Quad9", 498, 5)] };
+      case "none":
+        return { ...own, ip: null, country: null, region: null, city: null, asn: null, org: null, latency: null, jitter: null, loss: null,
+          targets: [row("Cloudflare", null, 20), row("Google", null, 20), row("Quad9", null, 20)] };
+      default:
+        return { ...own, latency: 48, jitter: 4, loss: 0, targets: [row("Cloudflare", 48, 0), row("Google", 61, 0), row("Quad9", 73, 1)] };
+    }
   },
   get_logs: ({ since }) => {
     const first = logTotal - logs.length;
