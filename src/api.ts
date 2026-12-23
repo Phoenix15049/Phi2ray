@@ -86,6 +86,7 @@ export type Settings = {
   console: boolean;
   /** Daily check for a new release, only while connected and through the connection. */
   updateCheck: boolean;
+  introduced: boolean;
 };
 
 /** The newest release on GitHub, as the last check found it. */
@@ -249,7 +250,7 @@ const tauri: Backend = {
 const backend: Backend = "__TAURI_INTERNALS__" in window || !import.meta.env.DEV ? tauri : mock;
 
 export const api = {
-  getState: () => backend.call<{ groups: Group[]; profiles: Profile[]; settings: Settings }>("get_state"),
+  getState: () => backend.call<{ groups: Group[]; profiles: Profile[]; settings: Settings; update: UpdateInfo | null }>("get_state"),
   importLinks: (text: string, groupId: string, newGroupName?: string) =>
     backend.call<{ groupId: string; added: number; errors: string[] }>("import_links", { text, groupId, newGroupName }),
   readConfigArchive: (base64: string) =>

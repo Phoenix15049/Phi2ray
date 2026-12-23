@@ -73,9 +73,12 @@ let profiles: Profile[] = [
 ];
 // Screenshot helpers: ?demo=connected&lang=fa&theme=light starts the mock in that state.
 const params = new URLSearchParams(location.search);
+if (params.has("intro")) profiles = [];
 let settings: Settings = {
   ...DEFAULT_SETTINGS,
-  selected: profiles[0].id,
+  selected: profiles[0]?.id ?? null,
+  // ?intro shows the first-run pages, over an empty list.
+  introduced: !params.has("intro"),
   language: params.get("lang") === "fa" ? "fa" : "en",
   theme: (params.get("theme") as Settings["theme"]) ?? DEFAULT_SETTINGS.theme,
   // ?absolute previews the Absolute palette.
@@ -135,8 +138,24 @@ const mockStatus = () => ({
   xrayFound: true, tunFound: true, elevated: true, coreError: null,
 });
 
+// ?update pretends a newer release exists; ?update=page one that this build can't install itself.
+const updateInfo = () => {
+  const newer = params.has("update");
+  return {
+    current: "0.2.5",
+    latest: newer ? "0.2.6" : "0.2.5",
+    newer,
+    page: "https://github.com/Phoenix15049/Phi2ray/releases/tag/v0.2.6",
+    notes: "",
+    publishedAt: null,
+    installable: newer && params.get("update") !== "page",
+    checkedAt: Date.now(),
+  };
+};
+if (params.has("update")) setTimeout(() => emit("update-available", updateInfo()), 1500);
+
 const handlers: Record<string, (args: Record<string, any>) => unknown> = {
-  get_state: () => ({ groups, profiles, settings }),
+  get_state: () => ({ groups, profiles, settings, update: null }),
   import_links: ({ text, groupId, newGroupName }) => {
     const links = String(text).split(/\s+/).filter((l) => l.includes("://"));
     if (links.length && newGroupName) {
@@ -384,22 +403,15 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
   clear_logs: () => {
     logs.length = 0;
   },
-  // ?update pretends a newer release exists.
   check_update: async () => {
     await wait(700);
-    const newer = params.has("update");
-    return {
-      current: "0.2.4",
-      latest: newer ? "0.2.5" : "0.2.4",
-      newer,
-      page: "https://github.com/Phoenix15049/Phi2ray/releases/tag/v0.2.5",
-      notes: "",
-      publishedAt: null,
-      installable: newer,
-      checkedAt: Date.now(),
-    };
+    return updateInfo();
   },
   install_update: async () => {
+    for (let percent = 0; percent <= 100; percent += 4) {
+      emit("update-progress", percent);
+      await wait(120);
+    }
     await wait(1500);
     throw "Updates can't be installed in the preview.";
   },

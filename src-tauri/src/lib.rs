@@ -110,6 +110,8 @@ struct Snapshot {
     /// Without credentials: the window never needs them.
     profiles: Vec<ProfileView>,
     settings: Settings,
+    /// What the last update check found, for a window that wasn't listening yet.
+    update: Option<update::UpdateInfo>,
 }
 
 #[derive(Serialize)]
@@ -173,8 +175,9 @@ async fn blocking<T: Send + 'static>(
 
 #[tauri::command]
 fn get_state(state: State<AppState>) -> Snapshot {
+    let update = state.update.lock().unwrap().as_ref().map(|found| found.info.clone());
     let store = state.store.lock().unwrap();
-    Snapshot { groups: store.groups.clone(), profiles: store.profiles.iter().map(Profile::view).collect(), settings: store.settings.clone() }
+    Snapshot { update, groups: store.groups.clone(), profiles: store.profiles.iter().map(Profile::view).collect(), settings: store.settings.clone() }
 }
 
 // ---------- Servers and groups ----------
@@ -559,6 +562,50 @@ where
     }
 }
 
+const CONNECTION_CHANGING: &str = "The connection is changing. Try again in a moment.";
+
+/// Runs `work` directly, only while nothing is connected or blocked and as long as `wanted`.
+///
+/// Unlike `with_connection_route` this doesn't hold `switching`: it is for work that takes
+/// seconds or more, and pressing connect must never wait for it. The work is dropped as soon as
+/// a connection change begins instead.
+async fn while_idle<T: Send + 'static>(
+    app: &AppHandle,
+    work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+    wanted: impl Fn() -> bool,
+) -> Result<T, String> {
+    let generation = blocking(app.clone(), |_, state| {
+        let _idle = state.switching.try_lock().map_err(|_| CONNECTION_CHANGING.to_string())?;
+        match proxy_port(state)? {
+            Some(_) => Err(CONNECTION_CHANGING.to_string()),
+            None => Ok(state.generation.load(Ordering::SeqCst)),
+        }
+    }).await??;
+    let mut task = tauri::async_runtime::spawn(work);
+    loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut task).await {
+            return done.map_err(|e| e.to_string())?;
+        }
+        let state = app.state::<AppState>();
+        if !wanted() || state.generation.load(Ordering::SeqCst) != generation || state.switching.try_lock().is_err() {
+            task.abort();
+            return Err(CONNECTION_CHANGING.into());
+        }
+    }
+}
+
+/// Through the connection when there is one; otherwise directly, while idle.
+async fn with_update_route<T, F>(app: &AppHandle, request: impl FnOnce(Option<probe::LocalProxy>) -> F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    match blocking(app.clone(), |_, state| proxy_port(state)).await?? {
+        Some(proxy) => request(Some(proxy)).await,
+        None => while_idle(app, request(None), || true).await,
+    }
+}
+
 async fn fetch_subscription(app: &AppHandle, url: &str) -> Result<subscription::Fetched, String> {
     let url = url.to_owned();
     with_connection_route(app.clone(), move |proxy| async move {
@@ -833,7 +880,7 @@ async fn open_link(name: String) -> Result<(), String> {
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<update::UpdateInfo, String> {
     let version = app.package_info().version.to_string();
-    let found = with_connection_route(app.clone(), move |proxy| async move {
+    let found = with_update_route(&app, move |proxy| async move {
         update::check(proxy.as_ref(), &version).await
     }).await?;
     *app.state::<AppState>().update.lock().unwrap() = Some(found.clone());
@@ -853,8 +900,14 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         let asset = found.asset.ok_or("This release has no verifiable Windows file.")?;
         let version = found.info.latest;
         let (download_asset, download_version) = (asset.clone(), version.clone());
-        let path = with_connection_route(app.clone(), move |proxy| async move {
-            update::install::download(&download_asset, &download_version, proxy.as_ref()).await
+        let (window, shown) = (app.clone(), AtomicU64::new(0));
+        let progress = move |percent: u64| {
+            if shown.swap(percent, Ordering::Relaxed) != percent {
+                let _ = window.emit("update-progress", percent);
+            }
+        };
+        let path = with_update_route(&app, move |proxy| async move {
+            update::install::download(&download_asset, &download_version, proxy.as_ref(), progress).await
         }).await?;
         blocking(app, move |app, state| {
             update::install::verify(&path, &version)?;
@@ -875,22 +928,52 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     }
 }
 
-/// Checks for a new release at most once a day, only while connected and only through the
-/// connection, so GitHub never sees the user's own address. Off with the setting.
+/// Checks for a new release once after Phi2ray opens, then once a day. The first check goes out
+/// directly when nothing is connected; the daily ones only ever go through the connection. Off
+/// with the setting.
 async fn update_checker(app: AppHandle) {
-    const DAY_MS: u64 = 24 * 3600 * 1000;
-    tokio::time::sleep(Duration::from_secs(120)).await;
+    const MINUTE_MS: u64 = 60 * 1000;
+    const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+    const TICK: Duration = Duration::from_secs(10);
+    let opened = now_ms();
     let version = app.package_info().version.to_string();
-    let mut last_check: Option<u64> = None;
     let mut announced: Option<String> = None;
+    let mut retry_at = 0u64;
+    let mut failures = 0u32;
+    let mut was_connected = false;
+    // The window comes first.
+    tokio::time::sleep(Duration::from_secs(4)).await;
     loop {
         let state = app.state::<AppState>();
-        let enabled = state.store.lock().unwrap().settings.update_check;
-        let due = last_check.is_none_or(|at| now_ms().saturating_sub(at) >= DAY_MS);
-        if let Some(proxy) = connection::internal_proxy(&state).filter(|_| enabled && due) {
-            match update::check(Some(&proxy), &version).await {
+        let now = now_ms();
+        let via = connection::internal_proxy(&state);
+        if via.is_some() && !was_connected {
+            // A new way out, worth trying soon, but not in the middle of connecting.
+            retry_at = now + 5000;
+            failures = 0;
+        }
+        was_connected = via.is_some();
+        let (enabled, connecting_soon) = {
+            let settings = &state.store.lock().unwrap().settings;
+            (settings.update_check, settings.auto_connect && settings.selected.is_some() && now.saturating_sub(opened) < MINUTE_MS)
+        };
+        // Checks by hand count too.
+        let last = state.update.lock().unwrap().as_ref().map(|found| found.info.checked_at);
+        let due = match last {
+            None => via.is_some() || !connecting_soon,
+            Some(at) => via.is_some() && now.saturating_sub(at) >= DAY_MS,
+        };
+        if enabled && due && now >= retry_at {
+            let result = match &via {
+                Some(proxy) => update::check(Some(proxy), &version).await,
+                None => {
+                    let version = version.clone();
+                    while_idle(&app, async move { update::check(None, &version).await }, || true).await
+                }
+            };
+            match result {
                 Ok(found) => {
-                    last_check = Some(now_ms());
+                    failures = 0;
                     let info = found.info.clone();
                     *state.update.lock().unwrap() = Some(found);
                     if info.newer && announced.as_deref() != Some(info.latest.as_str()) {
@@ -899,10 +982,17 @@ async fn update_checker(app: AppHandle) {
                         let _ = app.emit("update-available", info);
                     }
                 }
-                Err(e) => connection::log(&state, format!("[app] Update check failed: {e}")),
+                Err(e) => {
+                    // Without a connection, being offline is the usual reason and not worth a line.
+                    if via.is_some() {
+                        connection::log(&state, format!("[app] Update check failed: {e}"));
+                    }
+                    retry_at = now_ms() + (MINUTE_MS << failures.min(4)).min(15 * MINUTE_MS);
+                    failures += 1;
+                }
             }
         }
-        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -921,35 +1011,12 @@ async fn connection_info(app: AppHandle) -> Result<netinfo::Report, String> {
 }
 
 /// The PC's own connection, checked directly and only while nothing is connected or blocked.
-///
-/// Unlike `with_connection_route` this doesn't hold `switching`: the check takes seconds, and
-/// pressing connect must never wait for it. It is dropped as soon as a change begins instead.
 #[tauri::command]
 async fn check_line(app: AppHandle) -> Result<linecheck::Report, String> {
-    const BUSY: &str = "The connection is changing. Try again in a moment.";
     // Opening the page again replaces a check that is still running.
     static LATEST: AtomicU64 = AtomicU64::new(0);
     let run = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
-    let generation = blocking(app.clone(), |_, state| {
-        let _idle = state.switching.try_lock().map_err(|_| BUSY.to_string())?;
-        match proxy_port(state)? {
-            Some(_) => Err(BUSY.to_string()),
-            None => Ok(state.generation.load(Ordering::SeqCst)),
-        }
-    }).await??;
-    let mut check = tauri::async_runtime::spawn(linecheck::run());
-    loop {
-        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut check).await {
-            return done.map_err(|e| e.to_string())?;
-        }
-        let state = app.state::<AppState>();
-        if LATEST.load(Ordering::SeqCst) != run || state.generation.load(Ordering::SeqCst) != generation
-            || state.switching.try_lock().is_err()
-        {
-            check.abort();
-            return Err(BUSY.into());
-        }
-    }
+    while_idle(&app, linecheck::run(), || LATEST.load(Ordering::SeqCst) == run).await
 }
 
 /// Only the lines the window hasn't seen yet; see `LogBuf::page`.

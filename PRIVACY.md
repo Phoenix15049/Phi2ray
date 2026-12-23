@@ -54,10 +54,11 @@ The connection map can estimate your location from your computer's timezone loca
 hides that marker because it changes the system timezone to the VPN exit's timezone.
 
 - **GitHub (`api.github.com`), for updates.** With *Settings → About → Check for updates* on
-  (the default), Phi2ray asks GitHub for the newest release at most once a day, and only while
-  connected, through your server: GitHub sees your server's address, never yours. *Check now*
-  while disconnected asks GitHub directly. The request carries a generic User-Agent and nothing
-  about you. On Windows, *Update* downloads the release file from GitHub through the same path.
+  (the default), Phi2ray asks GitHub for the newest release when it opens, and once a day while
+  connected. While connected, this goes through your server and GitHub sees its address. If
+  nothing is connected when Phi2ray opens, or when you press *Check now* or *Update*, GitHub is
+  asked directly and sees yours, but never while traffic is blocked or Absolute is on. The
+  request carries a generic User-Agent and nothing about you. On Windows, *Update* downloads the release file from GitHub through the same path.
   Turn the setting off to stop automatic checks.
 
 These services have their own privacy policies. Your server's operator can see the traffic you

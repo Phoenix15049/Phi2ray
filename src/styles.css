@@ -3588,3 +3588,165 @@ select {
 .ulog-foot > .btn {
   flex: none;
 }
+
+/* ---------- Update on the main screen ---------- */
+.update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 6px 12px 6px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--on-fill);
+  background: var(--fill);
+  opacity: calc(1 - var(--t) * 2);
+  animation: rise 0.35s var(--glide);
+  transition: filter 0.2s;
+}
+.update-chip:hover {
+  filter: brightness(1.08);
+}
+.update-chip svg {
+  width: 13px;
+  height: 13px;
+}
+.update-failed {
+  margin-top: 12px;
+}
+.update-progress {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.update-progress progress {
+  inline-size: 100%;
+  block-size: 6px;
+  border: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  color: var(--accent);
+  background: var(--line);
+}
+.update-progress progress::-webkit-progress-bar { background: var(--line); }
+.update-progress progress::-webkit-progress-value { background: currentColor; border-radius: 3px; transition: inline-size 0.2s; }
+
+/* ---------- Introduction ---------- */
+.page-body:has(> .intro) {
+  display: flex;
+}
+.intro {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: max-content;
+}
+.intro-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  animation: rise 0.45s var(--glide) both;
+}
+.intro-art {
+  display: grid;
+  place-items: center;
+  height: 176px;
+  margin-bottom: 12px;
+}
+.intro-art > img {
+  width: 116px;
+  height: 116px;
+}
+.intro-art .iris {
+  width: 168px;
+  height: 168px;
+}
+.intro-links {
+  display: grid;
+  gap: 8px;
+  width: 210px;
+  list-style: none;
+}
+.intro-links li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.intro-links svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+.intro-shield {
+  display: grid;
+  place-items: center;
+  width: 136px;
+  height: 136px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.intro-page h3 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+:root[lang="fa"] .intro-page h3 {
+  font-size: 19px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.intro-page p {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.intro-page .intro-more {
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.intro-page .segmented {
+  align-self: center;
+  width: 220px;
+  margin-top: 8px;
+}
+.intro-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 16px;
+}
+.intro-dots {
+  flex: 1;
+  display: flex;
+  gap: 6px;
+}
+.intro-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  transition: width 0.3s var(--glide), background 0.3s;
+}
+.intro-dots .on {
+  width: 18px;
+  background: var(--accent);
+}

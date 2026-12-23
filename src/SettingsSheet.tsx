@@ -37,6 +37,10 @@ type Props = {
   about: About | null;
   update: UpdateInfo | null;
   onUpdateFound: (info: UpdateInfo) => void;
+  updateProgress: number | null;
+  updateError: string | null;
+  onInstallUpdate: () => void;
+  onIntro: () => void;
   busy: boolean;
   needsReconnect: boolean;
   covered: boolean;
@@ -440,7 +444,15 @@ export function SettingsSheet(p: Props) {
           auto={s.updateCheck}
           onAuto={(updateCheck) => p.onChange({ updateCheck })}
           onFound={p.onUpdateFound}
+          progress={p.updateProgress}
+          installError={p.updateError}
+          onInstall={p.onInstallUpdate}
         />
+        <Group>
+          <Row icon={Icon.flag()} title={t("introTitle")} hint={t("introHint")}>
+            <button className="btn small" onClick={p.onIntro}>{t("introShow")}</button>
+          </Row>
+        </Group>
         {p.about && (
           <p className="hint selectable">
             {t("coresFolder")}: <span className="ltr">{p.about.coreDir}</span>
@@ -557,33 +569,39 @@ function Section(props: { id: StringKey; hint?: string; children: ReactNode }) {
   );
 }
 
-/** The update check: automatic (through the connection) or by hand, and the update itself. */
-function UpdatePanel(props: { update: UpdateInfo | null; auto: boolean; onAuto: (on: boolean) => void; onFound: (info: UpdateInfo) => void }) {
+/** The update check, automatic or by hand, and the update itself. */
+function UpdatePanel(props: {
+  update: UpdateInfo | null;
+  auto: boolean;
+  onAuto: (on: boolean) => void;
+  onFound: (info: UpdateInfo) => void;
+  progress: number | null;
+  installError: string | null;
+  onInstall: () => void;
+}) {
   const t = useT();
-  const [state, setState] = useState<"idle" | "checking" | "installing">("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
   const info = props.update;
+  const installing = props.progress !== null;
+  const busy = checking || installing;
+  const error = checkError ?? props.installError;
   const check = () => {
-    setState("checking");
+    setChecking(true);
     setError(null);
     api.checkUpdate()
       .then(props.onFound)
       .catch((e) => setError(String(e)))
-      .finally(() => setState("idle"));
+      .finally(() => setChecking(false));
   };
   const install = () => {
-    setState("installing");
     setError(null);
-    // On success Phi2ray exits and the new version starts; nothing comes back here.
-    api.installUpdate().catch((e) => {
-      setError(String(e));
-      setState("idle");
-      setConfirm(false);
-    });
+    setConfirm(false);
+    props.onInstall();
   };
-  const status = state === "checking" ? t("updateChecking")
-    : state === "installing" ? t("updateInstalling")
+  const status = checking ? t("updateChecking")
+    : props.progress !== null ? (props.progress < 100 ? t("updateDownloading", { n: props.progress }) : t("updateVerifying"))
     : info?.newer ? t("updateAvailable", { v: info.latest })
     : info ? t("updateLatest", { v: info.current })
     : t("updateNotChecked");
@@ -601,19 +619,19 @@ function UpdatePanel(props: { update: UpdateInfo | null; auto: boolean; onAuto: 
         </div>
         <div className="row-control update-actions">
           {info?.newer && info.installable && !confirm && (
-            <button className="btn small primary" onClick={() => setConfirm(true)} disabled={state !== "idle"}>{t("updateInstall")}</button>
+            <button className="btn small primary" onClick={() => setConfirm(true)} disabled={busy}>{t("updateInstall")}</button>
           )}
           {confirm && (
             <>
-              <button className="btn small primary" onClick={install} disabled={state !== "idle"}>{t("updateRestart")}</button>
-              <button className="btn small" onClick={() => setConfirm(false)} disabled={state !== "idle"}>{t("cancel")}</button>
+              <button className="btn small primary" onClick={install} disabled={busy}>{t("updateRestart")}</button>
+              <button className="btn small" onClick={() => setConfirm(false)} disabled={busy}>{t("cancel")}</button>
             </>
           )}
           {info?.newer && !info.installable && (
             <button className="btn small primary" onClick={() => api.openLink("releases").catch(() => {})}>{t("updateOpenPage")}</button>
           )}
           {!confirm && (
-            <button className="btn small" onClick={check} disabled={state !== "idle"}>{t("updateCheckNow")}</button>
+            <button className="btn small" onClick={check} disabled={busy}>{t("updateCheckNow")}</button>
           )}
         </div>
       </div>

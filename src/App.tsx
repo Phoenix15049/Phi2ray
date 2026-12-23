@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from "./defaults";
 import { AddKind, AddSheet, GroupSheet, LibraryAction, LibraryDialog, looksLikeSubscription } from "./GroupSheets";
 import { I18n, makeT, StringKey } from "./i18n";
 import { InfoSheet } from "./InfoSheet";
+import { Intro } from "./Intro";
 import { LineSheet } from "./LineSheet";
 import { LibraryMenu, MenuAction } from "./LibraryMenu";
 import { useReorder } from "./reorder";
@@ -33,7 +34,7 @@ import {
 } from "./ui";
 
 type Phase = "idle" | "connecting" | "connected" | "reconnecting" | "disconnecting";
-type SheetName = "add" | "settings" | "split" | "info" | "logs" | "admin" | "group" | "quit" | "absolute" | "settings-absolute" | "library" | null;
+type SheetName = "add" | "settings" | "split" | "info" | "logs" | "admin" | "group" | "quit" | "absolute" | "settings-absolute" | "library" | "update" | "intro" | null;
 type LibraryTarget = { kind: LibraryKind; id: string; name: string };
 type Toast = { id: number; kind: "info" | "error"; text: string };
 
@@ -61,6 +62,7 @@ const LIVE_SETTINGS: (keyof Settings)[] = [
   "logLines",
   "console",
   "updateCheck",
+  "introduced",
 ];
 
 /** `inert` takes hidden parts of the stage and deck out of the tab order. */
@@ -126,8 +128,13 @@ export default function App() {
   const [logs, setLogs] = useState<{ lines: string[]; next: number }>({ lines: [], next: 0 });
   const [about, setAbout] = useState<About | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  /** How much of the update is downloaded, in percent; null while none is being installed. */
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
+  const sheetRef = useRef(sheet);
+  sheetRef.current = sheet;
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const hadSession = useRef(false);
@@ -238,6 +245,8 @@ export default function App() {
         const [state, st] = await Promise.all([reload(), refreshStatus()]);
         const selected = state.profiles.find((p) => p.id === state.settings.selected);
         if (selected) setActiveGroup(selected.groupId);
+        if (state.update) setUpdate(state.update);
+        if (first && !state.settings.introduced) setSheet((now) => now ?? "intro");
         if (first && state.settings.autoConnect && selected && !st.session) connect(selected.id);
       } catch (e) {
         toast("error", String(e));
@@ -254,10 +263,9 @@ export default function App() {
       }),
       onEvent<string>("connect-error", handleConnectError),
       onEvent("close-requested", () => setSheet("quit")),
-      onEvent<UpdateInfo>("update-available", (info) => {
-        setUpdate(info);
-        toast("info", tRef.current("updateToast", { v: info.latest }));
-      }),
+      onEvent<UpdateInfo>("update-available", (info) => setUpdate(info)),
+      // Late events must not bring back the progress of a failed download.
+      onEvent<number>("update-progress", (percent) => setUpdateProgress((now) => (now === null ? null : percent))),
     ];
     return () => offs.forEach((off) => off.then((f) => f()));
   }, [reload, refreshStatus, connect, toast, handleConnectError]);
@@ -407,6 +415,22 @@ export default function App() {
     });
     settingsWrites.current = result.then(() => {});
     return result;
+  };
+
+  const installUpdate = () => {
+    setUpdateProgress(0);
+    setUpdateError(null);
+    // On success Phi2ray exits and the new version starts; nothing comes back here.
+    api.installUpdate().catch((e) => {
+      setUpdateProgress(null);
+      setUpdateError(String(e));
+      if (sheetRef.current !== "update" && sheetRef.current !== "settings") toast("error", String(e));
+    });
+  };
+
+  const closeIntro = (next: SheetName) => {
+    setSheet(next);
+    if (!settings.introduced) void saveSettings({ introduced: true });
   };
 
   const togglePower = () => {
@@ -850,6 +874,15 @@ export default function App() {
                 <DropBadge outages={session.outages} count={session.outageCount} lang={settings.language} />
               )}
             </div>
+            {update?.newer && (
+              <button className="update-chip" {...inert(snap > 0)}
+                onClick={() => (update.installable ? setSheet("update") : void api.openLink("releases").catch((e) => toast("error", String(e))))}
+                title={t(update.installable ? "updateAvailable" : "updateManualHint", { v: update.latest })}>
+                {Icon.down()}
+                {updateProgress === null ? t("updateGet", { v: update.latest })
+                  : updateProgress < 100 ? t("updateDownloading", { n: updateProgress }) : t("updateVerifying")}
+              </button>
+            )}
           </div>
 
           <div className="field">
@@ -1198,6 +1231,10 @@ export default function App() {
             about={about}
             update={update}
             onUpdateFound={setUpdate}
+            updateProgress={updateProgress}
+            updateError={updateError}
+            onInstallUpdate={installUpdate}
+            onIntro={() => setSheet("intro")}
             busy={busy}
             needsReconnect={needsReconnect && live}
             covered={sheet === "split" || sheet === "settings-absolute"}
@@ -1259,6 +1296,32 @@ export default function App() {
               <button className="btn primary" disabled={busy} onClick={() => void confirmSwitch()}>{t("switchConfirm")}</button>
             </div>
           </Sheet>
+        </Presence>
+
+        <Presence show={sheet === "update"}>
+          <Sheet dialog title={t("updateAvailable", { v: update?.latest ?? "" })} onClose={() => setSheet(null)}>
+            <p className="lead">{t("updateConfirmHint")}</p>
+            {updateError && <div className="alert danger update-failed" role="alert">{updateError}</div>}
+            {updateProgress !== null && (
+              <div className="update-progress" role="status">
+                <progress value={updateProgress} max={100} aria-label={t("updateInstalling")} />
+                <span>{updateProgress < 100 ? t("updateDownloading", { n: updateProgress }) : t("updateVerifying")}</span>
+              </div>
+            )}
+            <div className="sheet-actions">
+              {updateError ? (
+                <button className="btn" onClick={() => api.openLink("releases").catch(() => {})}>{t("updateOpenPage")}</button>
+              ) : (
+                <button className="btn" onClick={() => setSheet(null)}>{t(updateProgress === null ? "updateLater" : "updateHide")}</button>
+              )}
+              <button className="btn primary" onClick={installUpdate} disabled={updateProgress !== null || busy}>{t("updateRestart")}</button>
+            </div>
+          </Sheet>
+        </Presence>
+
+        <Presence show={sheet === "intro"}>
+          <Intro language={settings.language} hasServers={profiles.length > 0} onLanguage={(language) => void saveSettings({ language })}
+            onAdd={() => closeIntro("add")} onClose={() => closeIntro(null)} />
         </Presence>
 
         <Presence show={sheet === "logs"}>

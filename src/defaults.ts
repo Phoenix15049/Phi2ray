@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: Settings = {
   language: "en",
   theme: "system",
   alwaysOnTop: false,
-  // `cfg!(windows)` in Rust: some Linux desktops show no tray icons, and a hidden window would seem lost there.
   console: false,
   updateCheck: true,
+  introduced: false,
 };

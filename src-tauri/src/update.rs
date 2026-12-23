@@ -1,9 +1,10 @@
 //! Update check against the project's GitHub releases, and on Windows a verified in-place update
 //! of the portable exe.
 //!
-//! Privacy: automatic checks only run while connected, through Phi2ray's private proxy, so
-//! GitHub sees the server's address and never the user's. A check the user starts by hand when
-//! not connected goes out directly. Nothing about the user is sent: only a generic User-Agent.
+//! Privacy: while connected, everything goes through Phi2ray's private proxy, so GitHub sees the
+//! server's address and never the user's. The one check after Phi2ray opens, and what the user
+//! starts by hand, go out directly when nothing is connected; never while traffic is blocked.
+//! Nothing about the user is sent: only a generic User-Agent.
 //!
 //! Integrity of an update (Windows):
 //! - only the release's own asset, `Phi2ray-<version>-windows-x64.exe`, from this repository,
@@ -220,7 +221,8 @@ pub mod install {
     }
 
     /// Downloads the asset into the protected folder and checks size and digest while writing.
-    pub async fn download(asset: &Asset, version: &str, proxy: Option<&LocalProxy>) -> Result<PathBuf, String> {
+    /// `progress` gets the percentage so far.
+    pub async fn download(asset: &Asset, version: &str, proxy: Option<&LocalProxy>, progress: impl Fn(u64)) -> Result<PathBuf, String> {
         if asset.size > MAX_EXE {
             return Err("The update is unexpectedly large.".into());
         }
@@ -254,6 +256,7 @@ pub mod install {
                 }
                 hasher.update(&chunk);
                 file.write_all(&chunk).map_err(|e| format!("Cannot save the update: {e}"))?;
+                progress(written * 100 / asset.size);
             }
             Ok(())
         }.await;

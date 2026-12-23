@@ -36,7 +36,7 @@ between that sets them up safely, watches them, and stays out of your way.
 ## Contents
 
 - [Why I made it](#why-i-made-it)
-- [What's new in 0.2.4](#whats-new-in-024)
+- [What's new in 0.2.5](#whats-new-in-025)
 - [Install](#install)
 - [First steps](#first-steps)
 - [Supported configurations](#supported-configurations)
@@ -55,35 +55,29 @@ many options that I was never sure what I'd turned on. Others looked simple but 
 comfortable with: a SOCKS port open on `1080` for any program to find, DNS going straight to my ISP,
 and a few seconds of leaking every time the connection hiccuped. So I wrote my own.
 
-## What's new in 0.2.4
+## What's new in 0.2.5
 
 **New**
 
-- **Clash / Mihomo and SIP008 subscriptions.** `proxies:` YAML files and SIP008 JSON import like
-  any other subscription, by link, file, drag-and-drop or ZIP. Each entry passes the same checks
-  as a share link.
-- **Drop counter.** When the connection drops and comes back by itself, a small badge next to the
-  clock counts it. Hover or focus it to see when each drop started and how long it lasted. It
-  resets when you connect by hand.
-- **Absolute theme.** While Absolute is on, the whole app takes on its own palette (parchment and
-  indigo in light mode, a midnight-and-gold vault in dark mode), so you always know it's on.
-- **Updates.** Phi2ray checks GitHub for a new release once a day, only while connected and
-  through your server. On Windows, *Update* downloads the release, verifies it and restarts as the
-  new version. *Settings → About* has *Check now* and the on/off switch.
-- Import OpenVPN profiles, supported sing-box outbounds and chains, OpenConnect endpoints, MASQUE
-  Xray outbounds and ZIP bundles. File import keeps the supported entries of a mixed selection
-  and explains skipped formats.
+- **Introduction.** The first launch shows four short pages: what Phi2ray is, how to add a server,
+  how to connect, and what happens when the connection drops. *Settings → About* shows it again.
+- **Get update, on the main screen.** Phi2ray looks for a new release each time it opens, and a
+  button appears when there is one. On Windows it downloads the release, verifies it, puts it in
+  place and restarts; elsewhere it opens the release page.
+- **Your own connection.** While disconnected, the globe shows your current IP and provider, with
+  latency, jitter and rough packet loss.
+- **Usage log.** Settings keep 30 days of connections with time and data per server, only on your
+  computer.
+- **Tray button** next to minimize, a ping button for each server, and a question before switching
+  servers while connected.
 
-**Security**
+**Fixed**
 
-- Windows: the elevated app drops environment variables that WebView2, .NET, Go and the cores
-  read, and starts every program with a minimal environment; libraries load from System32 only;
-  the running exe is locked so it can't be swapped.
-- Linux: the root helper talks over a private socket pair, re-encodes every config it checks,
-  validates Xray configs too, and gives sing-box the process-lookup capabilities only when the
-  split tunnel lists apps.
-- Faster server tests (a sliding window instead of fixed batches) and a log view that fetches only
-  new lines.
+- WireGuard DNS goes through the tunnel.
+- A test URL that stops answering no longer counts as a dropped connection while traffic still
+  gets through.
+- The exit IP and country come back after every automatic restart.
+- Pressing connect no longer waits for an update download to finish.
 
 Earlier versions are described on the [releases page](https://github.com/Phoenix15049/Phi2ray/releases).
 
@@ -291,14 +285,15 @@ as-is.
   own connection instead: IP, provider, latency, jitter and rough packet loss.
 - **Usage log** (Settings): 30 days of connections with time and data per server, kept only on your
   computer.
-- **Updates**: a quiet daily check through your server; one-click verified update on Windows.
+- **Updates**: a check when Phi2ray opens and once a day after that; one-click verified update on
+  Windows.
 - The two rays on the main screen are your download and upload, moving with your real traffic.
 - A tray icon, dark and light themes, and a full Persian interface.
 
 ## Privacy and security
 
 - No accounts, telemetry or analytics, and no Phi2ray server. The update check talks only to
-  GitHub, and automatically only through your server. Details: [privacy policy](PRIVACY.md).
+  GitHub, through your server while connected. Details: [privacy policy](PRIVACY.md).
 - Saved servers are encrypted for your account (DPAPI on Windows, a keyring key on Linux).
   Server details reach the cores through stdin and never touch the disk in plain text.
 - Local proxy ports use random numbers and passwords. Error messages and logs never include a
@@ -398,8 +393,8 @@ Releases are built only by GitHub Actions, from a version tag.
 5. **Tag the release** from that same commit:
 
    ```bash
-   git tag -a v0.2.4 -m "Phi2ray 0.2.4"
-   git push origin refs/tags/v0.2.4
+   git tag -a v0.2.5 -m "Phi2ray 0.2.5"
+   git push origin refs/tags/v0.2.5
    ```
 
 6. **Publish.** When the tagged run succeeds, open **Releases**, review the draft (the Windows
@@ -410,9 +405,9 @@ Keep the Windows file name `Phi2ray-<version>-windows-x64.exe`: the in-app updat
 exactly that asset and its GitHub digest.
 
 If a failed run already used the tag and nothing was published, check what the remote tag points
-to with `git ls-remote origin "refs/tags/v0.2.4*"`. From the corrected commit, recreate the tag
-with `git tag -fa v0.2.4 -m "Phi2ray 0.2.4"` and push it with
-`git push --force-with-lease=refs/tags/v0.2.4:OLD_TAG_OBJECT origin refs/tags/v0.2.4`, replacing
+to with `git ls-remote origin "refs/tags/v0.2.5*"`. From the corrected commit, recreate the tag
+with `git tag -fa v0.2.5 -m "Phi2ray 0.2.5"` and push it with
+`git push --force-with-lease=refs/tags/v0.2.5:OLD_TAG_OBJECT origin refs/tags/v0.2.5`, replacing
 `OLD_TAG_OBJECT` with the hash from the row without `^{}`. Re-running the old workflow would build
 the old commit.
 
@@ -427,7 +422,7 @@ build attestation:
 gh attestation verify <file> -R Phoenix15049/Phi2ray
 ```
 
-For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.4-windows-x64.exe`
+For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.5-windows-x64.exe`
 in PowerShell, check for `Valid`, and compare the certificate's subject with the expected publisher.
 
 ## Things people ask

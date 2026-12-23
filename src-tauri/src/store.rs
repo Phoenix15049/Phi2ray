@@ -11,7 +11,7 @@ use crate::split::SplitTunnel;
 use crate::subscription::Subscription;
 
 /// Bump when a default changes in a way existing users should get.
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 
 /// The key exists but can't be reached right now (a locked or missing keyring). The store isn't
 /// damaged, so it must be left alone. Windows never reports this.
@@ -108,8 +108,10 @@ pub struct Settings {
 
     /// The `phi2ray` console command: on PATH, and the running app takes its commands.
     pub console: bool,
-    /// Look for a new release once a day, only while connected and through the connection.
+    /// Look for a new release when Phi2ray opens, then once a day through the connection.
     pub update_check: bool,
+    /// The first-run introduction was shown.
+    pub introduced: bool,
 }
 
 impl Default for Settings {
@@ -146,6 +148,7 @@ impl Default for Settings {
             always_on_top: false,
             console: false,
             update_check: true,
+            introduced: false,
         }
     }
 }
@@ -210,6 +213,10 @@ impl Settings {
             self.kill_switch = true;
             self.block_quic = true;
         }
+        if self.version < 3 {
+            // Came from a version without the introduction: this user knows their way around.
+            self.introduced = true;
+        }
         if self.test_url == "http://www.gstatic.com/generate_204" || self.test_url == "http://cp.cloudflare.com/generate_204" {
             self.test_url.replace_range(..4, "https");
         }
@@ -246,7 +253,7 @@ impl Store {
                 store.settings.migrate();
                 if store.settings.validate().is_err() {
                     let selected = store.settings.selected.take();
-                    store.settings = Settings { selected, ..Settings::default() };
+                    store.settings = Settings { selected, introduced: store.settings.introduced, ..Settings::default() };
                 }
                 store.repair_groups();
                 store
@@ -399,6 +406,18 @@ mod tests {
         assert!(s.bypass_lan);
         assert!(s.kill_switch);
         assert_eq!(s.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn the_introduction_is_only_for_new_users() {
+        assert!(!Store::fresh().settings.introduced);
+        let mut updated: Settings = serde_json::from_str(r#"{"version":2,"killSwitch":false}"#).unwrap();
+        updated.migrate();
+        assert!(updated.introduced && !updated.kill_switch);
+        // Closing the window before finishing it shows it again.
+        let mut unfinished = Settings::default();
+        unfinished.migrate();
+        assert!(!unfinished.introduced);
     }
 
     #[test]

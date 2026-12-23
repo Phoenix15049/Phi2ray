@@ -151,8 +151,11 @@ The elevated app also distrusts what a normal program could have changed for it:
 
 ## Updates
 
-Phi2ray asks GitHub for the newest release once a day, only while connected and through your
-server, and only with *Check for updates* on. *Check now* works any time. On Windows, *Update*:
+With *Check for updates* on, Phi2ray asks GitHub for the newest release shortly after it opens, and
+once a day while connected. A connection is always used when there is one; with *Connect on launch*
+the check waits for it. Otherwise the first check goes out directly, never while traffic is
+blocked, and gives way as soon as you press connect. *Check now* works any time. On Windows,
+*Update*:
 
 1. downloads `Phi2ray-<version>-windows-x64.exe` from this repository's release, from GitHub's
    own hosts over HTTPS, into the administrators-only `Program Files\Phi2ray\updates` folder;
@@ -162,7 +165,7 @@ server, and only with *Check for updates* on. *Check now* works any time. On Win
    once more through a handle that keeps it from changing, starts it and exits.
 
 If any check fails, nothing is changed. Linux packages update through the system's package
-manager; Phi2ray only tells you a new version is out.
+manager; Phi2ray only tells you a new version is out and opens the release page.
 
 ## Console control
 
