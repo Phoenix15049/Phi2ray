@@ -15,21 +15,42 @@ use crate::config;
 use crate::parser::Profile;
 use crate::xray::PortState;
 
-pub struct TestTarget(Url);
+pub struct TestTarget {
+    url: Url,
+    /// Test the servers the way they would be connected to.
+    fragment: bool,
+}
 
 impl TestTarget {
-    pub fn parse(address: &str) -> Result<Self, String> {
+    pub fn parse(address: &str, fragment: bool) -> Result<Self, String> {
         let url = Url::parse(address.trim()).map_err(|_| "Invalid test URL.")?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
             || !url.username().is_empty() || url.password().is_some() {
             return Err("Use an HTTPS or HTTP test URL without credentials.".into());
         }
-        Ok(Self(url))
+        Ok(Self { url, fragment })
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
     }
 }
 
 /// Returns the round-trip time in milliseconds, or None if the server doesn't work.
 pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &TestTarget) -> Option<u32> {
+    let url = target.url();
+    with_core(exe, asset_dir, profile, target, |proxy| async move { crate::probe::measure(url, &proxy).await }).await
+}
+
+/// Runs `work` with a local proxy into a core started just for this profile, and stops the core
+/// afterwards, also when the caller gives up in the middle. None if the server or the core
+/// doesn't work.
+pub async fn with_core<T, F>(
+    exe: &Path, asset_dir: &Path, profile: &Profile, target: &TestTarget, work: impl FnOnce(crate::probe::LocalProxy) -> F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = Option<T>>,
+{
     let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
     let credential = || rand::thread_rng().sample_iter(Alphanumeric).take(24).map(char::from).collect::<String>();
     let proxy = crate::probe::LocalProxy { port, user: credential(), pass: credential() };
@@ -38,6 +59,7 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
         crate::bridge::config(profile, profile.address.parse().ok()?, &proxy, false).ok()?
     } else {
         let mut cfg = config::build_test(profile, port);
+        if target.fragment { config::fragment(&mut cfg["outbounds"][0]); }
         cfg["inbounds"][0]["settings"]["accounts"] = serde_json::json!([{ "user": proxy.user, "pass": proxy.pass }]);
         cfg
     }.to_string();
@@ -46,7 +68,7 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
     // reaches the server directly.
     #[cfg(not(windows))]
     if crate::helper::running() {
-        return test_with_helper(cfg, &proxy, target, bridge).await;
+        return with_helper(cfg, proxy, target, bridge, work).await;
     }
 
     let bridge_exe = asset_dir.join(crate::xray::SING_BOX_EXE);
@@ -81,20 +103,33 @@ pub async fn test(exe: &Path, asset_dir: &Path, profile: &Profile, target: &Test
     let sent = stdin.write_all(cfg.as_bytes()).await.is_ok();
     drop(stdin);
 
-    let result = if sent && wait_ready(&mut child, port).await { measure(&proxy, target, bridge).await } else { None };
+    let ready = sent && wait_ready(&mut child, port).await && wait_relay(&proxy, target, bridge).await;
+    let result = if ready { work(proxy).await } else { None };
     let _ = child.kill().await;
     result
 }
 
 #[cfg(not(windows))]
-async fn test_with_helper(config: String, proxy: &crate::probe::LocalProxy, target: &TestTarget, bridge: bool) -> Option<u32> {
+async fn with_helper<T, F>(
+    config: String, proxy: crate::probe::LocalProxy, target: &TestTarget, bridge: bool, work: impl FnOnce(crate::probe::LocalProxy) -> F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    /// The helper keeps a test core running until told otherwise, so it is told even when the
+    /// test is dropped halfway.
+    struct Running(u64);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let test = self.0;
+            std::thread::spawn(move || crate::helper::stop_test(test));
+        }
+    }
     let port = proxy.port;
-    let test = tokio::task::spawn_blocking(move || {
-        if bridge { crate::helper::start_bridge_test(config, port) } else { crate::helper::start_test(config, port) }
+    let _running = tokio::task::spawn_blocking(move || {
+        if bridge { crate::helper::start_bridge_test(config, port) } else { crate::helper::start_test(config, port) }.map(Running)
     }).await.ok()??;
-    let result = measure(proxy, target, bridge).await;
-    let _ = tokio::task::spawn_blocking(move || crate::helper::stop_test(test)).await;
-    result
+    if wait_relay(&proxy, target, bridge).await { work(proxy).await } else { None }
 }
 
 async fn wait_ready(child: &mut Child, port: u16) -> bool {
@@ -113,13 +148,9 @@ async fn wait_ready(child: &mut Child, port: u16) -> bool {
     false
 }
 
-/// Times one request through the local HTTP proxy on `port`.
-async fn measure(proxy: &crate::probe::LocalProxy, target: &TestTarget, bridge: bool) -> Option<u32> {
-    if bridge {
-        // The loopback listener can bind before the bridge can relay a request.
-        crate::probe::wait_for_server(target.0.as_str(), proxy, Duration::from_secs(20)).await.ok()?;
-    }
-    crate::probe::measure(target.0.as_str(), proxy).await
+/// The bridge's loopback listener can bind before it can relay a request.
+async fn wait_relay(proxy: &crate::probe::LocalProxy, target: &TestTarget, bridge: bool) -> bool {
+    !bridge || crate::probe::wait_for_server(target.url(), proxy, Duration::from_secs(20)).await.is_ok()
 }
 
 #[cfg(test)]
@@ -128,9 +159,9 @@ mod tests {
 
     #[test]
     fn test_target() {
-        assert!(TestTarget::parse("https://example.test/generate_204").is_ok());
-        assert!(TestTarget::parse("http://example.test:8080/").is_ok());
-        assert!(TestTarget::parse("http://user:password@example.test/").is_err());
-        assert!(TestTarget::parse("file:///etc/passwd").is_err());
+        assert!(TestTarget::parse("https://example.test/generate_204", false).is_ok());
+        assert!(TestTarget::parse("http://example.test:8080/", false).is_ok());
+        assert!(TestTarget::parse("http://user:password@example.test/", false).is_err());
+        assert!(TestTarget::parse("file:///etc/passwd", false).is_err());
     }
 }

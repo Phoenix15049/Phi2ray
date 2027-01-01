@@ -5,6 +5,8 @@
 compile_error!("Release builds must embed the cores: use `npm run build:exe`.");
 
 mod absolute;
+mod autostart;
+mod backup;
 mod bounded_lines;
 mod config;
 mod connection;
@@ -13,6 +15,7 @@ mod cores;
 mod core_hashes;
 mod delay;
 mod dns;
+mod fastest;
 mod firewall;
 #[cfg(not(windows))]
 mod helper;
@@ -25,10 +28,15 @@ mod bridge;
 mod parser;
 mod platform;
 mod probe;
+mod qr;
 mod proxy;
+mod servertest;
+mod share;
 mod split;
 mod store;
 mod subscription;
+#[cfg(feature = "embed-cores")]
+mod tools;
 mod tray;
 mod tun;
 mod update;
@@ -359,6 +367,74 @@ fn export_library_item(state: State<AppState>, kind: LibraryKind, id: String) ->
     serde_json::to_string_pretty(&export).map_err(|_| "Could not export the configuration.".into())
 }
 
+#[derive(Serialize)]
+struct ShareView {
+    link: String,
+    /// None when the link is too long for a QR code.
+    qr: Option<qr::Drawing>,
+}
+
+/// The server's share link and QR code. Both contain its credentials, so the window asks only
+/// when the user opens the share dialog.
+#[tauri::command]
+fn share_profile(state: State<AppState>, id: String) -> Result<ShareView, String> {
+    let link = {
+        let store = state.store.lock().unwrap();
+        share::link(store.profiles.iter().find(|p| p.id == id).ok_or("Server no longer exists.")?)?
+    };
+    let qr = qr::draw(&link);
+    Ok(ShareView { link, qr })
+}
+
+/// Reads the QR codes on the screen, with Phi2ray's own window out of the way for a moment.
+#[tauri::command]
+async fn scan_screen(app: AppHandle) -> Result<Vec<String>, String> {
+    let window = app.get_webview_window("main").ok_or("The window is gone.")?;
+    window.hide().map_err(|e| e.to_string())?;
+    // The window takes a moment to fade out.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let picture = blocking(app.clone(), |_, _| qr::capture()).await;
+    tray::show_window(&app);
+    let picture = picture??;
+    blocking(app, move |_, _| qr::read(&picture)).await
+}
+
+/// Reads the QR codes in a picture the window decoded: one byte of brightness per pixel, base64.
+#[tauri::command]
+async fn read_qr(app: AppHandle, width: usize, height: usize, pixels: String) -> Result<Vec<String>, String> {
+    blocking(app, move |_, _| {
+        let pixels = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, pixels).map_err(|_| "The picture is damaged.")?;
+        Ok(qr::read(&qr::Picture::new(width, height, pixels)?))
+    }).await?
+}
+
+// ---------- Backup ----------
+
+/// Saves a backup in the user's Downloads folder and returns where it is.
+#[tauri::command]
+async fn create_backup(app: AppHandle, password: String, stamp: String) -> Result<backup::Saved, String> {
+    blocking(app, move |app, state| {
+        let dir = app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| "Cannot find the Downloads folder.")?;
+        backup::create(state, app.package_info().version.to_string(), &dir, &stamp, &password)
+    }).await?
+}
+
+/// What is in a backup, before anything is replaced.
+#[tauri::command]
+async fn read_backup(app: AppHandle, text: String, password: String) -> Result<backup::Summary, String> {
+    blocking(app, move |_, _| backup::open(&text, &password).map(|contents| contents.summary())).await?
+}
+
+#[tauri::command]
+async fn restore_backup(app: AppHandle, text: String, password: String) -> Result<(), String> {
+    blocking(app, move |app, state| {
+        let settings = backup::restore(state, backup::open(&text, &password)?)?;
+        apply_window_settings(app, &settings);
+        state.logs.lock().unwrap().set_limit(settings.log_lines as usize);
+        Ok(())
+    }).await?
+}
+
 #[tauri::command]
 fn create_group(state: State<AppState>, name: String) -> Result<String, String> {
     let name = clean_name(&name)?;
@@ -562,7 +638,7 @@ where
     }
 }
 
-const CONNECTION_CHANGING: &str = "The connection is changing. Try again in a moment.";
+pub(crate) const CONNECTION_CHANGING: &str = "The connection is changing. Try again in a moment.";
 
 /// Runs `work` directly, only while nothing is connected or blocked and as long as `wanted`.
 ///
@@ -641,10 +717,9 @@ pub(crate) fn edit_settings(
     edit(&mut settings)?;
     settings.validate()?;
     settings.split.normalize()?;
-    let (kill_switch_changed, console_changed) = {
-        let store = state.store.lock().unwrap();
-        (store.settings.kill_switch != settings.kill_switch, store.settings.console != settings.console)
-    };
+    let kill_switch_changed = previous.kill_switch != settings.kill_switch;
+    let console_changed = previous.console != settings.console;
+    let autostart_changed = previous.autostart != settings.autostart;
     let absolute_changed = previous.absolute_mode != settings.absolute_mode;
     if absolute_changed && settings.absolute_mode && state.delay_testing.load(Ordering::SeqCst) {
         return Err("Wait for the server tests to finish before enabling Absolute.".into());
@@ -697,6 +772,7 @@ pub(crate) fn edit_settings(
     drop(store);
     let applied = (|| {
         if console_changed { console::apply(app, settings.console)?; }
+        if autostart_changed { autostart::apply(state, settings.autostart)?; }
         if change_firewall { connection::apply_kill_switch(state, &settings)?; }
         Ok::<_, String>(())
     })();
@@ -707,6 +783,7 @@ pub(crate) fn edit_settings(
             store.save(&state.paths.store).is_ok()
         };
         let console_restored = !console_changed || console::apply(app, previous.console).is_ok();
+        let autostart_restored = !autostart_changed || autostart::apply(state, previous.autostart).is_ok();
         let firewall_restored = !change_firewall || connection::apply_kill_switch(state, &previous).is_ok();
         if absolute_changed || release_absolute {
             absolute::phase(state, "error", Some(error.clone()));
@@ -715,7 +792,7 @@ pub(crate) fn edit_settings(
             connection::log(state, "[app] Previous kill-switch state could not be restored.");
             state.blocked.store(firewall::is_active(), Ordering::SeqCst);
         }
-        if !(console_restored && firewall_restored && persisted) {
+        if !(console_restored && autostart_restored && firewall_restored && persisted) {
             return Err(format!("{error} Some previous settings could not be restored."));
         }
         return Err(error);
@@ -813,9 +890,14 @@ fn close_window(app: AppHandle) {
 
 // ---------- Connection ----------
 
+/// `pick`: the user pressed connect, rather than choosing this exact server, so the "pick the
+/// fastest" setting applies.
 #[tauri::command]
-async fn connect(app: AppHandle, id: String) -> Result<Session, String> {
-    blocking(app, move |app, state| connection::connect(app, state, &id)).await?
+async fn connect(app: AppHandle, id: String, pick: Option<bool>) -> Result<Session, String> {
+    blocking(app, move |app, state| {
+        let id = if pick == Some(true) { fastest::choose(app, state, &id)? } else { id };
+        connection::connect(app, state, &id)
+    }).await?
 }
 
 #[tauri::command]
@@ -1036,18 +1118,29 @@ async fn test_delays(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
     run_delay_tests(&app, ids, |_| {}).await
 }
 
-/// Tests the given profiles (all if `ids` is empty). Each result is emitted as a `delay` event
-/// for the window and handed to `on_result`.
-pub(crate) async fn run_delay_tests(
-    app: &AppHandle,
-    ids: Vec<String>,
-    on_result: impl Fn(&DelayResult) + Send + Sync + 'static,
-) -> Result<(), String> {
-    struct Batch(AppHandle);
-    impl Drop for Batch {
-        fn drop(&mut self) { self.0.state::<AppState>().delay_testing.store(false, Ordering::SeqCst); }
+/// Marks a server test as running for as long as any part of it exists.
+struct TestBatch(AppHandle);
+
+impl Drop for TestBatch {
+    fn drop(&mut self) {
+        self.0.state::<AppState>().delay_testing.store(false, Ordering::SeqCst);
     }
-    let (profiles, target, exe, assets, batch) = blocking(app.clone(), move |app, state| -> Result<_, String> {
+}
+
+/// What the tests need, taken together before the first one starts.
+#[derive(Clone)]
+struct TestSetup {
+    app: AppHandle,
+    target: Arc<delay::TestTarget>,
+    exe: PathBuf,
+    assets: PathBuf,
+    _batch: Arc<TestBatch>,
+}
+
+/// The profiles named by `ids`, in that order (all if it is empty), and what testing them needs.
+/// Only one test runs at a time.
+async fn begin_tests(app: &AppHandle, ids: Vec<String>) -> Result<(Vec<Profile>, TestSetup), String> {
+    blocking(app.clone(), move |app, state| -> Result<_, String> {
         let _switching = state.switching.lock().unwrap();
         let store = state.store.lock().unwrap();
         if store.settings.absolute_mode || absolute::marker(state).exists() || state.absolute.lock().unwrap().phase == "error" {
@@ -1057,68 +1150,180 @@ pub(crate) async fn run_delay_tests(
         if !exe.exists() {
             return Err(format!("Xray core not found. Put {XRAY_EXE} in {}", state.paths.core.display()));
         }
-        let target = delay::TestTarget::parse(&store.settings.test_url)?;
-        let ids: std::collections::HashSet<_> = ids.into_iter().collect();
-        let profiles: Vec<Profile> = store.profiles.iter()
-            .filter(|p| ids.is_empty() || ids.contains(&p.id)).cloned().collect();
+        let target = delay::TestTarget::parse(&store.settings.test_url, store.settings.fragment)?;
+        let profiles = if ids.is_empty() {
+            store.profiles.clone()
+        } else {
+            let mut by_id: std::collections::HashMap<&str, &Profile> = store.profiles.iter().map(|p| (p.id.as_str(), p)).collect();
+            ids.iter().filter_map(|id| by_id.remove(id.as_str())).cloned().collect()
+        };
         if state.delay_testing.swap(true, Ordering::SeqCst) {
             return Err("A server test is already in progress.".into());
         }
-        Ok((profiles, target, exe, state.paths.core.clone(), Arc::new(Batch(app.clone()))))
-    }).await??;
+        let _batch = Arc::new(TestBatch(app.clone()));
+        Ok((profiles, TestSetup { app: app.clone(), target: Arc::new(target), exe, assets: state.paths.core.clone(), _batch }))
+    }).await?
+}
 
-    let target = Arc::new(target);
+impl TestSetup {
+    /// The profile as a core can use it: checked, and with its address looked up when the core
+    /// can't do that itself.
+    async fn prepare(&self, p: Profile) -> Option<Profile> {
+        match p.validated() {
+            Err(error) => {
+                xray::push_log(&self.app.state::<AppState>().logs, format!("[app] {error}"));
+                None
+            }
+            Ok(p) if p.uses_bridge()
+                || (p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err()) => {
+                blocking(self.app.clone(), move |_, state| {
+                    connection::resolve_profile_server(state, &p).map(|ip| connection::pin_address(&p, ip))
+                }).await.ok().and_then(Result::ok)
+            }
+            Ok(p) => Some(p),
+        }
+    }
+}
+
+/// Tests the given profiles (all if `ids` is empty). Each result is emitted as a `delay` event
+/// for the window and handed to `on_result`. Dropping this ends the tests still running.
+pub(crate) async fn run_delay_tests(
+    app: &AppHandle,
+    ids: Vec<String>,
+    on_result: impl Fn(&DelayResult) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let (profiles, setup) = begin_tests(app, ids).await?;
     let on_result = Arc::new(on_result);
     run_windowed(profiles, DELAY_TEST_PARALLEL, |p| {
-        let (app, exe, assets, target, batch) = (app.clone(), exe.clone(), assets.clone(), target.clone(), batch.clone());
-        let on_result = on_result.clone();
+        let (setup, on_result) = (setup.clone(), on_result.clone());
         async move {
-            let _batch = batch;
             let id = p.id.clone();
-            let prepared = match p.validated() {
-                Err(error) => {
-                    xray::push_log(&app.state::<AppState>().logs, format!("[app] {error}"));
-                    None
-                }
-                Ok(p) if p.uses_bridge()
-                    || (p.protocol == parser::Protocol::Wireguard && p.address.parse::<std::net::IpAddr>().is_err()) => {
-                    blocking(app.clone(), move |_, state| {
-                        connection::resolve_profile_server(state, &p).map(|ip| connection::pin_address(&p, ip))
-                    }).await.ok().and_then(Result::ok)
-                }
-                Ok(p) => Some(p),
-            };
-            let ms = match prepared {
-                Some(profile) => delay::test(&exe, &assets, &profile, &target).await,
+            let ms = match setup.prepare(p).await {
+                Some(profile) => delay::test(&setup.exe, &setup.assets, &profile, &setup.target).await,
                 None => None,
             };
             let result = DelayResult { id, ms };
             on_result(&result);
-            let _ = app.emit("delay", result);
+            let _ = setup.app.emit("delay", result);
         }
     }).await;
     Ok(())
 }
 
+/// Counts detailed tests; a test ends early once its number is no longer the latest.
+static SERVER_TEST: AtomicU64 = AtomicU64::new(0);
+
+/// The detailed test of the given servers (`servertest.rs`), with a download of `megabytes` each
+/// unless it is 0. Progress arrives as `server-test` events. Stops early on `stop_server_test`.
+#[tauri::command]
+async fn test_servers(app: AppHandle, ids: Vec<String>, megabytes: u32) -> Result<(), String> {
+    if ids.is_empty() || (megabytes != 0 && !servertest::SIZES.contains(&megabytes)) {
+        return Err("Invalid server test.".into());
+    }
+    let run = SERVER_TEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let (profiles, setup) = begin_tests(&app, ids).await?;
+    let mut task = tauri::async_runtime::spawn(run_server_tests(setup, profiles, megabytes));
+    loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut task).await {
+            return done.map_err(|e| e.to_string());
+        }
+        if SERVER_TEST.load(Ordering::SeqCst) != run {
+            task.abort();
+            // The next test can start as soon as this returns, so wait for the last core to end.
+            for _ in 0..50 {
+                if !app.state::<AppState>().delay_testing.load(Ordering::SeqCst) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[tauri::command]
+fn stop_server_test() {
+    SERVER_TEST.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn run_server_tests(setup: TestSetup, profiles: Vec<Profile>, megabytes: u32) {
+    use servertest::{Progress, Quality};
+    let working = Arc::new(Mutex::new(Vec::<(Profile, Quality)>::new()));
+    let order: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    run_windowed(profiles, DELAY_TEST_PARALLEL, |p| {
+        let (setup, working) = (setup.clone(), working.clone());
+        async move {
+            let id = p.id.clone();
+            let emit = |progress: Progress| { let _ = setup.app.emit("server-test", progress); };
+            emit(Progress { id: id.clone(), stage: "measuring", quality: None, speed: None });
+            let prepared = setup.prepare(p).await;
+            let quality = match &prepared {
+                Some(profile) => servertest::measure(&setup.exe, &setup.assets, profile, &setup.target).await,
+                None => Quality::default(),
+            };
+            // The list on the main page shows the same number as after an ordinary test.
+            let _ = setup.app.emit("delay", DelayResult { id: id.clone(), ms: quality.first });
+            let download = megabytes != 0 && quality.answered > 0;
+            emit(Progress { id, stage: if download { "waiting" } else { "done" }, quality: Some(quality.clone()), speed: None });
+            if let Some(profile) = prepared.filter(|_| download) {
+                working.lock().unwrap().push((profile, quality));
+            }
+        }
+    }).await;
+    let mut working = std::mem::take(&mut *working.lock().unwrap());
+    working.sort_by_key(|(p, _)| order.iter().position(|id| *id == p.id));
+    for (profile, quality) in working {
+        let emit = |stage, speed| {
+            let _ = setup.app.emit("server-test", Progress { id: profile.id.clone(), stage, quality: Some(quality.clone()), speed });
+        };
+        emit("downloading", None);
+        let speed = servertest::download(&setup.exe, &setup.assets, &profile, &setup.target, megabytes).await;
+        emit("done", speed);
+    }
+}
+
 /// Runs `work` for every item with at most `limit` running at once. A sliding window: each one
 /// that ends frees its slot for the next item straight away, so a single server that runs into
 /// its timeout holds up only its own slot, not the finished tests next to it.
+///
+/// Dropping the future ends everything that is still running.
 async fn run_windowed<T, F>(items: Vec<T>, limit: usize, work: impl Fn(T) -> F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let slots = Arc::new(Semaphore::new(limit.max(1)));
-    let mut tasks = Vec::with_capacity(items.len());
+    let mut tasks = tokio::task::JoinSet::new();
     for item in items {
         // The semaphore is never closed, so this only waits for a free slot.
         let Ok(slot) = slots.clone().acquire_owned().await else { break };
         let job = work(item);
-        tasks.push(tauri::async_runtime::spawn(async move {
+        tasks.spawn(async move {
             let _slot = slot;
             job.await;
-        }));
+        });
     }
-    for task in tasks { let _ = task.await; }
+    while tasks.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_windowed_tests_ends_the_running_ones() {
+    use std::sync::atomic::AtomicUsize;
+    let finished = Arc::new(AtomicUsize::new(0));
+    let alive = Arc::new(());
+    let (f, a) = (finished.clone(), alive.clone());
+    tauri::async_runtime::block_on(async move {
+        let work = run_windowed((0..4).collect(), 2, move |_: u32| {
+            let (finished, alive) = (f.clone(), a.clone());
+            async move {
+                let _alive = alive;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), work).await.is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    assert_eq!(finished.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&alive), 1);
 }
 
 #[cfg(test)]
@@ -1406,7 +1611,8 @@ pub fn run() {
             app.state::<AppState>().logs.lock().unwrap().set_limit(settings.log_lines as usize);
             tray::create(app.handle())?;
             console::startup(app.handle());
-            // `phi2ray start` launches the app into the tray; otherwise the window opens.
+            autostart::startup(&app.state::<AppState>());
+            // `phi2ray start` and the sign-in task launch the app into the tray; otherwise the window opens.
             if !std::env::args().any(|a| a == "--hidden") {
                 tray::show_window(app.handle());
             }
@@ -1446,6 +1652,14 @@ pub fn run() {
             get_logs,
             clear_logs,
             test_delays,
+            test_servers,
+            stop_server_test,
+            share_profile,
+            scan_screen,
+            read_qr,
+            create_backup,
+            read_backup,
+            restore_backup,
             about,
             relaunch_as_admin,
             ping_dns,

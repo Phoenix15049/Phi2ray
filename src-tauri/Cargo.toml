@@ -41,22 +41,30 @@ rand = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1", features = ["net", "time", "process", "sync", "io-util"] }
+# Backups: a key from the password, then authenticated encryption.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+chacha20poly1305 = "0.10"
+# Drawing and reading QR codes, without their image libraries.
+qrcode = { version = "0.14.1", default-features = false }
+rqrr = { version = "0.12", default-features = false, features = ["std"] }
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = { version = "0.14.3", default-features = false, optional = true }
 
-# Windows uses SChannel for general HTTPS and rustls for protected DNS bootstrap.
+# Windows uses SChannel for general HTTPS and rustls for protected DNS bootstrap. Windows fetches
+# root certificates when they are first needed, which the Absolute firewall prevents, so the
+# bundled Mozilla roots are trusted there next to the installed ones.
 # On Linux rustls with the system's certificates avoids depending on a specific OpenSSL version.
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip"] }
 libc = "0.2"
-chacha20poly1305 = "0.10"
 secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "rustls-tls-native-roots", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "gzip"] }
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",

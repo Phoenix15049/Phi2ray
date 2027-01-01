@@ -20,6 +20,9 @@ Phi2ray only contacts other systems for the things below.
   through your server after connecting, every 15 seconds while connected, and during *Test*.
   The default is Google's `generate_204`.
 
+*Pick the fastest*, when you turn it on, tests the servers of one group the same way each time you
+press connect. Backups, QR codes and reading a QR from the screen stay on your computer.
+
 ## Systems Phi2ray chooses
 
 - **Encrypted DNS: Cloudflare (`1.1.1.1`), Google (`8.8.8.8`) and Quad9 (`9.9.9.9`).** When you
@@ -28,11 +31,16 @@ Phi2ray only contacts other systems for the things below.
   confirmed in the last 7 days, your system's DNS is asked instead. Using a server's IP address
   in its link avoids these lookups entirely.
 - **Absolute startup DNS.** Direct encrypted lookups also try Cloudflare's `1.0.0.1` and Google's
-  `8.8.4.4` with their TLS hostnames. The public address confirmed through a successful HTTPS
-  probe for the same authenticated profile can be reused for 24 hours from the encrypted store.
+  `8.8.4.4` with their TLS hostnames. If none of them answers and no address from the last day is
+  known, Quad9's `149.112.112.112` and AdGuard's unfiltered `94.140.14.140` are asked as well. The public address confirmed through a successful HTTPS
+  probe for the same authenticated profile can be reused from the encrypted store, for 24 hours normally and for 30 days
+  when no encrypted DNS server answers.
   If encrypted DNS is unavailable, Absolute can also check a recent public address learned in
   ordinary mode or read the Windows DNS cache locally. It sends no ordinary DNS query for the
   address and verifies the new tunnel before opening user traffic.
+- **Cloudflare (`speed.cloudflare.com`), for the download part of the detailed test.** Only when you
+  turn that part on. The file is downloaded through the server being tested, which is contacted
+  directly like in *Test*.
 - **Cloudflare (`1.1.1.1/cdn-cgi/trace`).** Asked through your connection after connecting, to
   show your exit IP and country.
 - **Connection info: ipapi.co, IPQuery, FreeIPAPI, Cloudflare and proxycheck.io.** Requests run

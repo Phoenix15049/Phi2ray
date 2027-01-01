@@ -30,6 +30,7 @@ pub fn effective(s: &Settings) -> Settings {
         s.split.enabled = false;
         s.strict_route = true;
         s.ipv6 = false;
+        s.fragment = false;
         s.remote_dns = "https://1.1.1.1/dns-query".into();
         if !s.test_url.trim().to_ascii_lowercase().starts_with("https://") {
             s.test_url = Settings::default().test_url;
@@ -401,7 +402,7 @@ struct Native;
 pub(crate) use native::powershell;
 
 #[cfg(windows)]
-mod native {
+pub(crate) mod native {
     use super::*;
     use std::io::{BufRead, Write};
     use std::os::windows::io::AsRawHandle;
@@ -500,7 +501,25 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
         if text.is_empty() { "no details".into() } else { text.chars().take(300).collect() }
     }
 
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum ScriptError {
+        Start(String),
+        TimedOut,
+        /// The script's own message.
+        Failed(String),
+    }
+
+    /// `run_script` with the messages Absolute shows.
     pub(crate) fn powershell(script: &str, input: &str) -> Result<String, String> {
+        run_script(script, input).map_err(|e| match e {
+            ScriptError::Start(e) => format!("Windows timezone control could not start: {e}"),
+            ScriptError::TimedOut => "Windows timezone control timed out. Recovery record retained.".into(),
+            ScriptError::Failed(e) => format!("Windows protection update failed: {e}"),
+        })
+    }
+
+    /// Runs a fixed script in Windows' own PowerShell, without a window.
+    pub(crate) fn run_script(script: &str, input: &str) -> Result<String, ScriptError> {
         use base64::Engine;
         // No progress records: with stderr redirected PowerShell would write them there as CLIXML
         // ("Preparing modules for first use"), burying the real error message.
@@ -513,7 +532,7 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
             windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
         } as usize;
         if n == 0 || n >= buffer.len() {
-            return Err("Windows system directory unavailable".into());
+            return Err(ScriptError::Start("Windows system directory unavailable".into()));
         }
         let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
         let executable = system.join("WindowsPowerShell/v1.0/powershell.exe");
@@ -528,27 +547,27 @@ Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tzautoupdate' Start $d
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Windows timezone control could not start: {e}"))?;
+            .map_err(|e| ScriptError::Start(e.to_string()))?;
         if let Err(e) = crate::platform::bind_to_app(child.as_raw_handle()) {
             let _ = child.kill();
-            return Err(e);
+            return Err(ScriptError::Start(e));
         }
-        child.stdin.take().unwrap().write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        child.stdin.take().unwrap().write_all(input.as_bytes()).map_err(|e| ScriptError::Failed(e.to_string()))?;
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            if child.try_wait().map_err(|e| ScriptError::Failed(e.to_string()))?.is_some() {
                 break;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Windows timezone control timed out. Recovery record retained.".into());
+                return Err(ScriptError::TimedOut);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let output = child.wait_with_output().map_err(|e| ScriptError::Failed(e.to_string()))?;
         if !output.status.success() {
-            return Err(format!("Windows protection update failed: {}", script_error(&String::from_utf8_lossy(&output.stderr))));
+            return Err(ScriptError::Failed(script_error(&String::from_utf8_lossy(&output.stderr))));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim_start_matches('\u{feff}').trim().into())
     }

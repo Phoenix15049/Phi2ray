@@ -35,6 +35,8 @@ const MAX_FAILURES: u32 = 3;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A remembered server address is only used as a fallback for this long.
 const RESOLVED_MAX_AGE_SECS: u64 = 30 * 86_400;
+/// How old a remembered address may get before a successful lookup saves it again.
+const RESOLVED_REFRESH_SECS: u64 = 6 * 3600;
 /// When encrypted DNS fails, an address confirmed this recently is used before asking the
 /// network's DNS, which would see the server's name.
 const RESOLVED_RECENT_SECS: u64 = 7 * 86_400;
@@ -248,7 +250,7 @@ fn prepare_entry_over_active_tunnel(state: &AppState, profile: &Profile, profile
             return;
         }
     }
-    match tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(&profile.address, Some(&via), None, true)) {
+    match tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(&profile.address, Some(&via), None, crate::dns::Lookup::Strict)) {
         Ok(ip) => {
             *state.prepared_absolute_server.lock().unwrap() = Some(ConfirmedServer {
                 profile_key: profile_key.to_owned(), ip, checked: Instant::now(),
@@ -271,7 +273,8 @@ fn can_remember_server(profile: &Profile) -> bool {
         return false;
     }
     matches!(profile.stream.security.as_str(), "tls" | "reality")
-        || profile.protocol == Protocol::Wireguard
+        // `validate_profile` left only their authenticated ciphers, which need the server's key.
+        || matches!(profile.protocol, Protocol::Wireguard | Protocol::Shadowsocks | Protocol::Vmess)
         || (profile.protocol == Protocol::Vless && profile.method.starts_with("mlkem768x25519plus."))
 }
 
@@ -298,7 +301,18 @@ fn recent_public_entry(ip: IpAddr, checked_at: u64, now: u64, max_age: u64) -> O
     (crate::netinfo::is_public(ip) && now.checked_sub(checked_at).is_some_and(|age| age <= max_age)).then_some(ip)
 }
 
-fn cached_absolute_entry(state: &AppState, profile: &Profile, profile_key: &str) -> Option<IpAddr> {
+/// What Absolute dials when the first encrypted lookup gave nothing: an address seen in the last
+/// day, then more resolvers, then an address up to 30 days old. An old one may simply not work
+/// any more, but it can't do harm: nothing opens until the server has proved who it is.
+fn absolute_fallback(state: &AppState, profile: &Profile, profile_key: &str) -> Option<IpAddr> {
+    cached_absolute_entry(state, profile, profile_key, SAVED_ENTRY_MAX_AGE_SECS).or_else(|| {
+        log(state, "[absolute] Trying more encrypted DNS servers.");
+        tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(&profile.address, None, None, crate::dns::Lookup::StrictRetry))
+            .map_err(|details| log(state, format!("[absolute] They didn't help either: {details}"))).ok()
+    }).or_else(|| cached_absolute_entry(state, profile, profile_key, RESOLVED_MAX_AGE_SECS))
+}
+
+fn cached_absolute_entry(state: &AppState, profile: &Profile, profile_key: &str, max_age: u64) -> Option<IpAddr> {
     // DNS caches only supply a dial address. Use them only when the transport authenticates
     // the server, and keep the user traffic gate closed until the new tunnel passes its probe.
     if !can_remember_server(profile) { return None; }
@@ -306,7 +320,7 @@ fn cached_absolute_entry(state: &AppState, profile: &Profile, profile_key: &str)
     let confirmed = state.confirmed_server.lock().unwrap().as_ref()
         .and_then(|entry| entry.address_for(profile_key, Instant::now()));
     let verified = confirmed.or_else(|| profile.library.verified_absolute_entry.as_ref()
-        .and_then(|entry| saved_entry_address(entry, profile_key, now, SAVED_ENTRY_MAX_AGE_SECS)));
+        .and_then(|entry| saved_entry_address(entry, profile_key, now, max_age)));
     if verified.is_some() {
         log(state, "[absolute] Encrypted DNS unavailable; trying the verified address of this profile.");
         return verified;
@@ -315,7 +329,7 @@ fn cached_absolute_entry(state: &AppState, profile: &Profile, profile_key: &str)
         let store = state.store.lock().unwrap();
         let address = &profile.address;
         store.resolved.get(address).zip(store.resolved_at.get(address))
-            .and_then(|(&ip, &at)| recent_public_entry(ip, at, now, SAVED_ENTRY_MAX_AGE_SECS))
+            .and_then(|(&ip, &at)| recent_public_entry(ip, at, now, max_age))
     };
     if cached.is_some() {
         log(state, "[absolute] Encrypted DNS unavailable; checking an address learned in ordinary mode.");
@@ -462,7 +476,7 @@ fn connect_locked(app: &AppHandle, state: &AppState, id: &str) -> Result<Session
     } else if pin {
         let ip = resolve_profile_server(state, &profile);
         Some(if settings.absolute_mode {
-            ip.or_else(|error| cached_absolute_entry(state, &profile, &profile_key).ok_or(error))?
+            ip.or_else(|error| absolute_fallback(state, &profile, &profile_key).ok_or(error))?
         } else { ip? })
     } else { None };
     let original_address = profile.address.clone();
@@ -1242,11 +1256,12 @@ fn resolve_server_with_family(state: &AppState, address: &str, port: u16, ipv4: 
     // own DNS neither sees the server's name nor gets to answer it.
     let strict = state.store.lock().unwrap().settings.absolute_mode;
     let via = internal_proxy(state);
-    let doh = tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(address, via.as_ref(), ipv4, strict));
+    let doh = tauri::async_runtime::block_on(crate::dns::resolve_bootstrap(address, via.as_ref(), ipv4,
+        if strict { crate::dns::Lookup::Strict } else { crate::dns::Lookup::Ordinary }));
     if strict {
         return doh.map_err(|details| {
             log(state, format!("[absolute] Encrypted DNS for {address}: {details}"));
-            format!("Cannot resolve server {address} in Absolute mode. Encrypted DNS is unavailable or gave no usable address. See Logs for details.")
+            format!("Cannot resolve server {address} in Absolute mode. This network seems to block encrypted DNS. Turn Absolute off, connect once in normal mode, then turn it on while connected. Or set the server's Absolute entry IP from its menu. See Logs for details.")
         });
     }
     let doh = doh.ok();
@@ -1275,7 +1290,7 @@ fn resolve_server_with_family(state: &AppState, address: &str, port: u16, ipv4: 
     let mut store = state.store.lock().unwrap();
     match found.iter().find(|ip| ip.is_ipv4()).or(found.first()) {
         Some(&ip) => {
-            let stale = store.resolved_at.get(address).is_none_or(|&t| now.saturating_sub(t) > 86_400);
+            let stale = store.resolved_at.get(address).is_none_or(|&t| now.saturating_sub(t) > RESOLVED_REFRESH_SECS);
             if store.resolved.get(address) != Some(&ip) || stale {
                 store.resolved.insert(address.to_string(), ip);
                 store.resolved_at.insert(address.to_string(), now);
@@ -1429,6 +1444,11 @@ mod tests {
         assert!(can_remember_server(&tls));
         tls.stream.allow_insecure = true;
         assert!(!can_remember_server(&tls));
+        // Their shared key authenticates the server; without a cipher nothing does.
+        let mut ss = parse_link("ss://YWVzLTI1Ni1nY206cGE6c3M@origin.example:8388").unwrap();
+        assert!(can_remember_server(&ss));
+        ss.method = "none".into();
+        assert!(!can_remember_server(&ss));
         let mut separate = profile;
         separate.stream.options = Some(serde_json::json!({"xhttpSettings": {"extra": {"downloadSettings": {"security":"tls"}}}}));
         assert!(!can_remember_server(&separate));

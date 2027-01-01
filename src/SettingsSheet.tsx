@@ -49,6 +49,8 @@ type Props = {
   onModeChange: (mode: Mode) => void;
   onReconnect: () => void;
   onOpenSplit: () => void;
+  onBackup: () => void;
+  onRestore: () => void;
   onClose: () => void;
 };
 
@@ -62,6 +64,7 @@ const SECTIONS: { key: StringKey; icon: () => ReactNode }[] = [
   { key: "vpnAdapter", icon: Icon.chip },
   { key: "localProxy", icon: Icon.hash },
   { key: "usageSection", icon: Icon.chart },
+  { key: "backupSection", icon: Icon.archive },
   { key: "diagnostics", icon: Icon.pulse },
   { key: "consoleSection", icon: Icon.terminal },
   { key: "about", icon: Icon.info },
@@ -242,8 +245,14 @@ export function SettingsSheet(p: Props) {
           ))}
         </div>
         <Group>
+          <Row icon={Icon.home()} title={t(p.status.absoluteSupported ? "autostart" : "autostartLinux")} hint={t("autostartHint")}>
+            <Switch checked={s.autostart} onChange={(v) => p.onChange({ autostart: v })} label={t(p.status.absoluteSupported ? "autostart" : "autostartLinux")} />
+          </Row>
           <Row icon={Icon.play()} title={t("connectOnLaunch")} hint={t("connectOnLaunchHint")}>
             <Switch checked={s.autoConnect} onChange={(v) => p.onChange({ autoConnect: v })} label={t("connectOnLaunch")} />
+          </Row>
+          <Row icon={Icon.sort()} title={t("pickFastest")} hint={t(s.absoluteMode ? "pickFastestAbsolute" : "pickFastestHint")}>
+            <Switch checked={!s.absoluteMode && s.pickFastest} onChange={(v) => p.onChange({ pickFastest: v })} label={t("pickFastest")} disabled={s.absoluteMode} />
           </Row>
           <Row icon={Icon.bolt()} title={t("connectTimeout")} hint={t("connectTimeoutHint")}>
             <select className="select" aria-label={t("connectTimeout")} value={s.connectTimeout ?? ""}
@@ -337,6 +346,9 @@ export function SettingsSheet(p: Props) {
           <Row icon={Icon.noBolt()} title={t("blockQuic")} hint={t("blockQuicHint")}>
             <Switch checked={s.blockQuic} onChange={(v) => p.onChange({ blockQuic: v })} label={t("blockQuic")} />
           </Row>
+          <Row icon={Icon.scissors()} title={t("fragment")} hint={t(s.absoluteMode ? "fragmentAbsolute" : "fragmentHint")}>
+            <Switch checked={!s.absoluteMode && s.fragment} onChange={(v) => p.onChange({ fragment: v })} label={t("fragment")} disabled={s.absoluteMode} />
+          </Row>
         </Group>
       </Section>
 
@@ -389,6 +401,17 @@ export function SettingsSheet(p: Props) {
 
       <Section id="usageSection">
         <UsagePanel session={p.status.session} profiles={p.profiles} language={s.language} />
+      </Section>
+
+      <Section id="backupSection">
+        <Group>
+          <Row icon={Icon.archive()} title={t("backupCreate")} hint={t("backupCreateHint")}>
+            <button className="btn small" onClick={p.onBackup}>{t("backupCreateButton")}</button>
+          </Row>
+          <Row icon={Icon.refresh()} title={t("backupRestore")} hint={t("backupRestoreHint")}>
+            <button className="btn small" onClick={p.onRestore} disabled={p.busy}>{t("backupRestoreButton")}</button>
+          </Row>
+        </Group>
       </Section>
 
       <Section id="diagnostics">

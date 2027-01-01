@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { isPicture, readQrPicture } from "./qrPicture";
 
 const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 128;
@@ -23,6 +24,7 @@ export function importFileError(error: unknown) {
       case "large": return "dropTooLarge";
       case "many": return "dropTooManyFiles";
       case "archive": return "dropInvalidArchive";
+      case "qr": return "qrNotFound";
       case "npv": return "unreadableNpvFile";
       case "npvs": return "protectedNpvFile";
       case "npvs-passphrase": return "npvPassphraseFile";
@@ -132,6 +134,12 @@ export async function readImportFiles(files: File[], translate: TranslateError):
     const nativeFormat = extension === "npvs" || extension === "npvo" ? "npv" : extension;
     const knownNative = Object.prototype.hasOwnProperty.call(nativeFileMessages, nativeFormat);
     try {
+      if (isPicture(file)) {
+        const codes = await readQrPicture(file).catch(() => []);
+        if (!codes.length) throw new Error("qr");
+        append(codes.join("\n"));
+        continue;
+      }
       const bytes = new Uint8Array(await file.arrayBuffer());
       const zip = bytes[0] === 0x50 && bytes[1] === 0x4b &&
         ((bytes[2] === 3 && bytes[3] === 4) || (bytes[2] === 5 && bytes[3] === 6));

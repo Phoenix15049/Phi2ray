@@ -149,6 +149,9 @@ pub fn build(p: &Profile, inb: &Inbounds, s: &Settings, assets: &Assets) -> Valu
     if wireguard {
         config["dns"] = crate::parser::wireguard::dns(p, ipv4_only);
     }
+    if s.fragment && !s.absolute_mode {
+        fragment(&mut config["outbounds"][0]);
+    }
     // The HTTP inbound is for the proxy modes only (the system proxy and apps set up by hand).
     // System mode remains compatible with apps that can't send proxy credentials.
     if s.mode != Mode::Tun {
@@ -167,6 +170,23 @@ pub fn build(p: &Profile, inb: &Inbounds, s: &Settings, assets: &Assets) -> Valu
         }));
     }
     config
+}
+
+/// Splits the TLS handshake with the server into small pieces, for networks that read the site
+/// name in it to block connections. Only the first packet of a connection is touched, so the
+/// speed afterwards is the same. Anything that doesn't start with TLS over TCP is left alone.
+pub fn fragment(outbound: &mut Value) {
+    // WireGuard has no stream settings, and indexing would add an empty one.
+    let Some(stream) = outbound.get_mut("streamSettings") else { return };
+    let tcp = matches!(stream["network"].as_str(), Some("tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp"));
+    let tls = matches!(stream["security"].as_str(), Some("tls" | "reality"));
+    // XHTTP with only h3 is QUIC, over UDP.
+    let quic = stream["network"] == "xhttp" && stream["tlsSettings"]["alpn"] == json!(["h3"]);
+    if tcp && tls && !quic {
+        stream["finalmask"] = json!({ "tcp": [{ "type": "fragment", "settings": {
+            "packets": "tlshello", "lengths": ["100-200"], "delays": ["10-20"]
+        } }] });
+    }
 }
 
 /// Minimal config for the delay test: one local HTTP inbound, everything goes to the server.
@@ -383,6 +403,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fragment_is_opt_in_and_touches_only_tls_over_tcp() {
+        let assets = || Assets { geoip: false, geosite: false };
+        let on = Settings { fragment: true, ..Settings::default() };
+        let id = "11111111-2222-3333-4444-555555555555";
+        let config = |link: &str, s: &Settings| build(&parse_link(link).unwrap(), &inbounds(), s, &assets());
+        let tls = format!("vless://{id}@example.com:443?security=tls&type=ws");
+        let reality = format!("vless://{id}@example.com:443?security=reality&pbk=K&flow=xtls-rprx-vision&type=tcp");
+        assert!(!Settings::default().fragment);
+        for link in [&tls, &reality] {
+            let (plain, mut split) = (config(link, &Settings::default()), config(link, &on));
+            assert!(plain["outbounds"][0]["streamSettings"].get("finalmask").is_none());
+            assert_eq!(split["outbounds"][0]["streamSettings"]["finalmask"]["tcp"][0]["type"], "fragment");
+            crate::helper_protocol::check_xray_config(&split, &[10801, 10802, 10803, 10804]).unwrap();
+            // Nothing else changes.
+            split["outbounds"][0]["streamSettings"].as_object_mut().unwrap().remove("finalmask");
+            assert_eq!(split, plain);
+        }
+        let absolute = crate::absolute::effective(&Settings { absolute_mode: true, ..on.clone() });
+        for link in [&tls, &reality] {
+            assert!(!config(link, &absolute).to_string().contains("finalmask"));
+        }
+        for link in [
+            format!("vless://{id}@example.com:80?type=ws"),
+            format!("vless://{id}@example.com:443?type=kcp&security=tls"),
+            format!("vless://{id}@example.com:443?type=xhttp&security=tls&alpn=h3"),
+            "ss://YWVzLTI1Ni1nY206cGE6c3M@example.com:8388".into(),
+            "hysteria2://pw@example.com:443".into(),
+        ] {
+            assert_eq!(config(&link, &on), config(&link, &Settings::default()), "{link}");
+        }
+        let wg = crate::parser::parse_many(&crate::parser::wireguard::tests::fixture()).profiles.remove(0);
+        assert_eq!(build(&wg, &inbounds(), &on, &assets()), build(&wg, &inbounds(), &Settings::default(), &assets()));
+    }
+
+    #[test]
     fn configuration_exports_reimport_with_advanced_options() {
         let source = crate::parser::custom::tests::sample(true);
         let mut profile = crate::parser::parse_many(&source.to_string()).profiles.remove(0);
@@ -488,6 +543,8 @@ pub(crate) mod tests {
         for (name, link) in &samples {
             let p = parse_link(link).unwrap().validated().unwrap();
             write(dir.join(format!("{name}.json")), &build(&p, &inbounds(), &Settings::default(), &assets));
+            let split = Settings { fragment: true, ..Settings::default() };
+            write(dir.join(format!("{name}-fragment.json")), &build(&p, &inbounds(), &split, &assets));
         }
         for tls in [false, true] {
             let raw = crate::parser::custom::tests::sample(tls);

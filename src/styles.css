@@ -3750,3 +3750,130 @@ select {
   width: 18px;
   background: var(--accent);
 }
+
+/* ---------- Share, backup and the detailed server test ---------- */
+.share-qr {
+  display: block;
+  width: min(100%, 270px);
+  margin: 12px auto 4px;
+  border-radius: 10px;
+}
+.share-problem {
+  margin-top: 10px;
+}
+.backup-lead {
+  margin-bottom: 12px;
+}
+.backup-path {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+  background: var(--surface);
+}
+.backup-file {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+.backup-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.field-error {
+  color: var(--bad);
+}
+.import-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.test-count {
+  font-weight: 400;
+  color: var(--text-3);
+}
+.test-size {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.test-size .segmented {
+  flex: 1;
+  max-width: 236px;
+}
+.test-list {
+  max-height: 268px;
+  margin: 12px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: 12px;
+  background: var(--surface);
+}
+.test-row {
+  padding: 9px 12px;
+}
+.test-row + .test-row {
+  border-top: 1px solid var(--line);
+}
+.test-row[data-busy] .test-name {
+  color: var(--accent);
+}
+.test-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.test-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+:root[lang="fa"] .test-name {
+  text-align: right;
+}
+.test-note {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.test-note.bad {
+  color: var(--bad);
+}
+.test-values {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+.test-values dt {
+  font-size: 10px;
+  color: var(--text-3);
+}
+.test-values dd {
+  margin: 1px 0 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+:root[lang="fa"] .test-values dd {
+  text-align: right;
+}
+.test-values [data-tone="ok"] { color: var(--ok); }
+.test-values [data-tone="warn"] { color: var(--warn); }
+.test-values [data-tone="bad"] { color: var(--bad); }

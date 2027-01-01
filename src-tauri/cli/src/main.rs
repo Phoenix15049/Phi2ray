@@ -8,6 +8,8 @@
 #[allow(dead_code)]
 mod ipc;
 mod clipboard;
+#[cfg(windows)]
+mod launch;
 mod pipe;
 mod start;
 

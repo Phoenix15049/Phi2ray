@@ -54,7 +54,8 @@ pub fn apply(app: &AppHandle, enabled: bool) -> Result<(), String> {
         #[cfg(not(windows))]
         let _ = pipe::publish_tool(false);
         if let Some(bin) = bin_dir(&state) {
-            if let Err(e) = install::remove(&bin) {
+            let keep_record = state.store.lock().unwrap().settings.autostart;
+            if let Err(e) = install::remove(&bin, keep_record) {
                 connection::log(&state, format!("[app] Console control: {e}"));
             }
         }
@@ -96,7 +97,7 @@ fn listen(app: &AppHandle) -> Result<(), String> {
 /// `Program Files\Phi2ray\bin`, next to the cores. Builds without embedded cores have no
 /// administrator-only folder, so they don't install the command (the tool can still be run
 /// from where it was built).
-fn bin_dir(state: &AppState) -> Option<PathBuf> {
+pub(crate) fn bin_dir(state: &AppState) -> Option<PathBuf> {
     crate::cores::EMBEDDED.then(|| state.paths.core.parent().map(|p| p.join("bin"))).flatten()
 }
 
@@ -171,6 +172,7 @@ fn run(app: &AppHandle, command: Command, progress: &mut dyn FnMut(Value)) -> Re
             to_value(groups)
         }
         Command::Connect { server } => {
+            let named = server.is_some();
             let id = {
                 let store = state.store.lock().unwrap();
                 match server {
@@ -179,6 +181,8 @@ fn run(app: &AppHandle, command: Command, progress: &mut dyn FnMut(Value)) -> Re
                 }
             };
             connection::log(state, "[console] connect");
+            // A server named on the command line is the one that is wanted.
+            let id = if named { id } else { crate::fastest::choose(app, state, &id)? };
             let result = connection::connect(app, state, &id);
             changed(app);
             result?;
@@ -955,23 +959,17 @@ mod install {
     use std::fs;
     use std::path::Path;
 
-    use sha2::{Digest, Sha256};
     use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
     use winreg::{RegKey, RegValue};
 
-    /// The tool's name on PATH.
-    const TOOL_EXE: &str = "phi2ray.exe";
-    /// Written next to the tool: the app's path and hash (see `write_app_record`).
-    const APP_RECORD: &str = "app.json";
-
-    /// Built by `npm run build:exe` from `src-tauri/cli` before the app itself.
-    static TOOL: &[u8] = include_bytes!(env!("PHI2RAY_CLI_ZST"));
-    const TOOL_SHA256: &str = env!("PHI2RAY_CLI_SHA256");
+    use crate::tools;
 
     pub fn add(bin: &Path) -> Result<(), String> {
         fs::create_dir_all(bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
-        write_tool(bin)?;
-        write_app_record(bin);
+        tools::write(bin, &tools::CONSOLE)?;
+        // Hashing takes a moment, so it happens in the background.
+        let record_dir = bin.to_path_buf();
+        std::thread::spawn(move || tools::record_app(&record_dir));
         let dir = bin.to_string_lossy().into_owned();
         edit_path(|entries| {
             if !entries.iter().any(|e| same_dir(e, &dir)) {
@@ -980,48 +978,15 @@ mod install {
         })
     }
 
-    pub fn remove(bin: &Path) -> Result<(), String> {
+    /// `keep_record`: opening Phi2ray at sign-in still needs to know where the app is.
+    pub fn remove(bin: &Path, keep_record: bool) -> Result<(), String> {
         let dir = bin.to_string_lossy().into_owned();
         edit_path(|entries| entries.retain(|e| !same_dir(e, &dir)))?;
-        // A tool that is running right now can't be deleted; it's replaced or removed next time.
-        let _ = fs::remove_file(bin.join(TOOL_EXE));
-        let _ = fs::remove_file(bin.join(APP_RECORD));
-        Ok(())
-    }
-
-    fn write_tool(bin: &Path) -> Result<(), String> {
-        let path = bin.join(TOOL_EXE);
-        let old = path.with_extension("old");
-        let _ = fs::remove_file(&old);
-        if fs::read(&path).is_ok_and(|b| hex::encode(Sha256::digest(&b)) == TOOL_SHA256) {
-            return Ok(());
-        }
-        let data = zstd::decode_all(TOOL).map_err(|e| format!("cannot unpack the phi2ray command: {e}"))?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        // A running tool can't be overwritten, but it can be moved aside.
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::rename(&path, &old);
-            fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        tools::remove(bin, &tools::CONSOLE);
+        if !keep_record {
+            tools::remove_record(bin);
         }
         Ok(())
-    }
-
-    /// Where this exe is and its hash, so `phi2ray start` can launch the app, and only this
-    /// exact file. Hashing takes a moment, so it happens in the background.
-    fn write_app_record(bin: &Path) {
-        let record = bin.join(APP_RECORD);
-        std::thread::spawn(move || {
-            // Hashed through the handle that keeps the exe from being swapped, so the record can
-            // only ever name the file that is running now.
-            let Ok(exe) = crate::platform::own_exe() else { return };
-            let Some(sha256) = crate::platform::own_exe_sha256() else { return };
-            let json = serde_json::json!({ "path": exe, "sha256": sha256 });
-            let tmp = record.with_extension("tmp");
-            if fs::write(&tmp, json.to_string()).is_ok() {
-                let _ = fs::rename(&tmp, &record);
-            }
-        });
     }
 
     fn same_dir(a: &str, b: &str) -> bool {
@@ -1072,7 +1037,7 @@ mod install {
         Ok(())
     }
 
-    pub fn remove(_bin: &Path) -> Result<(), String> {
+    pub fn remove(_bin: &Path, _keep_record: bool) -> Result<(), String> {
         Ok(())
     }
 }

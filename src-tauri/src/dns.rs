@@ -57,9 +57,25 @@ pub(crate) const BOOTSTRAP_BACKUPS: [(&str, &str, &str, std::net::Ipv4Addr); 2] 
     ("Cloudflare backup", "https://one.one.one.one/dns-query", "one.one.one.one", std::net::Ipv4Addr::new(1, 0, 0, 1)),
     ("Google backup", "https://dns.google/dns-query", "dns.google", std::net::Ipv4Addr::new(8, 8, 4, 4)),
 ];
+/// Asked only when none of the above answered: some networks block the best-known resolvers.
+/// Not asked every time, since each one learns the server's name.
+pub(crate) const BOOTSTRAP_LAST: [(&str, &str, &str, std::net::Ipv4Addr); 2] = [
+    ("Quad9 backup", "https://dns.quad9.net/dns-query", "dns.quad9.net", std::net::Ipv4Addr::new(149, 112, 112, 112)),
+    ("AdGuard", "https://unfiltered.adguard-dns.com/dns-query", "unfiltered.adguard-dns.com", std::net::Ipv4Addr::new(94, 140, 14, 140)),
+];
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Absolute cannot fall back to the system resolver, so a slow TLS handshake gets more time.
 const ABSOLUTE_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(4);
+const ABSOLUTE_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Lookup {
+    Ordinary,
+    /// Absolute: nothing but these resolvers can be asked.
+    Strict,
+    /// Absolute, after `Strict` failed and nothing was remembered: more resolvers and more time.
+    StrictRetry,
+}
 
 fn bootstrap_name(name: &str) -> Option<&str> {
     let name = name.strip_suffix('.').unwrap_or(name);
@@ -110,19 +126,24 @@ pub(crate) fn cached_public_address(name: &str) -> Option<std::net::IpAddr> {
 }
 
 /// Resolve a public address by DoH. A private answer from one resolver must not win the race.
-pub async fn resolve_bootstrap(name: &str, proxy: Option<&crate::probe::LocalProxy>, ipv4: Option<bool>, strict: bool) -> Result<std::net::IpAddr, String> {
+pub async fn resolve_bootstrap(name: &str, proxy: Option<&crate::probe::LocalProxy>, ipv4: Option<bool>, lookup: Lookup) -> Result<std::net::IpAddr, String> {
+    let strict = lookup != Lookup::Ordinary;
     let name = bootstrap_name(name).ok_or("invalid DNS hostname")?;
-    let limit = if strict { ABSOLUTE_BOOTSTRAP_TIMEOUT } else { BOOTSTRAP_TIMEOUT };
-    let include_backups = strict && proxy.is_none();
+    let limit = match lookup {
+        Lookup::Ordinary => BOOTSTRAP_TIMEOUT,
+        Lookup::Strict => ABSOLUTE_BOOTSTRAP_TIMEOUT,
+        Lookup::StrictRetry => ABSOLUTE_RETRY_TIMEOUT,
+    };
+    let mut backups = Vec::new();
+    if strict && proxy.is_none() { backups.extend(BOOTSTRAP_BACKUPS); }
+    if lookup == Lookup::StrictRetry && proxy.is_none() { backups.extend(BOOTSTRAP_LAST); }
     let mut client = reqwest::Client::builder().no_proxy().timeout(limit).redirect(reqwest::redirect::Policy::none());
     if strict {
-        // Validate against local roots without Schannel's out-of-band certificate retrieval.
+        // Validate against local and bundled roots without Schannel's out-of-band certificate retrieval.
         client = client.use_rustls_tls();
     }
-    if include_backups {
-        for (_, _, host, ip) in BOOTSTRAP_BACKUPS {
-            client = client.resolve(host, std::net::SocketAddr::from((ip, 443)));
-        }
+    for &(_, _, host, ip) in &backups {
+        client = client.resolve(host, std::net::SocketAddr::from((ip, 443)));
     }
     client = match proxy.map(|p| p.for_reqwest()) {
         Some(Ok(p)) => client.proxy(p),
@@ -140,7 +161,7 @@ pub async fn resolve_bootstrap(name: &str, proxy: Option<&crate::probe::LocalPro
         let packet = query_packet_for(name, kind);
         let query = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&packet);
         let primary = ["Cloudflare", "Google", "Quad9"].into_iter().zip(BOOTSTRAP_DOH);
-        let backup = BOOTSTRAP_BACKUPS.into_iter().filter(|_| include_backups).map(|(label, url, _, _)| (label, url));
+        let backup = backups.iter().map(|&(label, url, _, _)| (label, url));
         for (provider, server) in primary.chain(backup) {
             let (client, url, packet) = (client.clone(), format!("{server}?dns={query}"), packet.clone());
             requests.spawn(async move {
@@ -346,6 +367,20 @@ mod tests {
         truncated[2] |= 2;
         assert_eq!(blocklist_answer(&truncated), None);
         assert_eq!(blocklist_answer(&[0; 4]), None);
+    }
+
+    #[test]
+    fn the_strict_client_builds_with_every_resolver_pinned() {
+        // An invalid name stops before any request; the resolver table itself must be sound.
+        let all: Vec<_> = BOOTSTRAP_BACKUPS.into_iter().chain(BOOTSTRAP_LAST).collect();
+        for (_, url, host, ip) in &all {
+            assert_eq!(url::Url::parse(url).unwrap().host_str(), Some(*host));
+            assert!(crate::netinfo::is_public((*ip).into()));
+        }
+        let ips: std::collections::HashSet<_> = all.iter().map(|r| r.3).collect();
+        assert_eq!(ips.len(), all.len());
+        let result = tauri::async_runtime::block_on(resolve_bootstrap("not a name", None, None, Lookup::StrictRetry));
+        assert_eq!(result.unwrap_err(), "invalid DNS hostname");
     }
 
     #[test]

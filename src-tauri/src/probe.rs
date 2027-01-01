@@ -56,7 +56,11 @@ pub fn second_opinion(test_url: &str, proxy: &LocalProxy) -> bool {
 }
 
 pub(crate) fn client(proxy: Option<&LocalProxy>) -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder().no_proxy().timeout(TIMEOUT)
+    client_with_timeout(proxy, TIMEOUT)
+}
+
+pub(crate) fn client_with_timeout(proxy: Option<&LocalProxy>, timeout: Duration) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder().no_proxy().timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     let builder = match proxy {
         Some(proxy) => builder.proxy(proxy.for_reqwest()?),

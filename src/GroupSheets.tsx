@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { DEFAULT_GROUP, Group } from "./api";
+import { api, DEFAULT_GROUP, Group } from "./api";
 import { importFileError, readImportFiles } from "./dropImport";
 import { useT } from "./i18n";
 import { Icon, Segmented, Sheet, Switch } from "./ui";
@@ -78,6 +78,7 @@ export function AddSheet(props: {
   defaultGroupId: string;
   onAddLinks: (text: string, groupId: string, newGroupName?: string) => Promise<boolean>;
   dropped?: boolean;
+  canScanScreen: boolean;
   onAddSubscription: (url: string) => Promise<boolean>;
   onCreateGroup: (name: string) => Promise<boolean>;
   onClose: () => void;
@@ -100,6 +101,36 @@ export function AddSheet(props: {
     const done = await action();
     setWorking(false);
     if (done) props.onClose();
+  };
+
+  const readFiles = async (files: File[]) => {
+    if (!files.length || working) return;
+    setFileError(null);
+    setWorking(true);
+    try {
+      const { text, warnings } = await readImportFiles(files, t);
+      if (text) setLinks(text);
+      if (warnings.length) setFileError(warnings.join(" "));
+      else if (!text) setFileError(t("dropEmpty"));
+    } catch (error) {
+      setFileError(t(importFileError(error)));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const scanScreen = async () => {
+    setFileError(null);
+    setWorking(true);
+    try {
+      const codes = await api.scanScreen();
+      if (codes.length) setLinks(codes.join("\n"));
+      else setFileError(t("qrNotOnScreen"));
+    } catch (error) {
+      setFileError(String(error));
+    } finally {
+      setWorking(false);
+    }
   };
 
   const submit = () => {
@@ -140,27 +171,29 @@ export function AddSheet(props: {
             placeholder={t("linksPlaceholder")}
             value={links}
             onChange={(e) => setLinks(e.target.value)}
+            onPaste={(e) => {
+              // A copied screenshot of a QR code; pasted text goes in as usual.
+              const files = Array.from(e.clipboardData.files);
+              if (!files.length || e.clipboardData.getData("text/plain")) return;
+              e.preventDefault();
+              void readFiles(files);
+            }}
             spellCheck={false}
           />
-          <button type="button" className="btn small import-file-button" disabled={working} onClick={() => fileInput.current?.click()}>
-            {Icon.down()}{t("chooseConfigFile")}
-          </button>
-          <input type="file" multiple hidden ref={fileInput} onChange={async (event) => {
+          <div className="import-tools">
+            <button type="button" className="btn small import-file-button" disabled={working} onClick={() => fileInput.current?.click()}>
+              {Icon.down()}{t("chooseConfigFile")}
+            </button>
+            {props.canScanScreen && (
+              <button type="button" className="btn small import-file-button" disabled={working} onClick={() => void scanScreen()} title={t("scanScreenHint")}>
+                {Icon.qr()}{t("scanScreen")}
+              </button>
+            )}
+          </div>
+          <input type="file" multiple hidden ref={fileInput} onChange={(event) => {
             const files = Array.from(event.target.files ?? []);
             event.target.value = "";
-            if (!files.length) return;
-            setFileError(null);
-            setWorking(true);
-            try {
-              const { text, warnings } = await readImportFiles(files, t);
-              if (text) setLinks(text);
-              if (warnings.length) setFileError(warnings.join(" "));
-              else if (!text) setFileError(t("dropEmpty"));
-            } catch (error) {
-              setFileError(t(importFileError(error)));
-            } finally {
-              setWorking(false);
-            }
+            void readFiles(files);
           }} />
           {fileError && <p role="alert" className="hint">{fileError}</p>}
           <label className="field-row import-destination">

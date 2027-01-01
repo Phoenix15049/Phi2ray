@@ -57,6 +57,10 @@ export type Settings = {
   mode: Mode;
   selected: string | null;
   autoConnect: boolean;
+  /** Open Phi2ray when the user signs in to the computer. */
+  autostart: boolean;
+  /** Pressing connect tests the selected server's group and uses the fastest one. */
+  pickFastest: boolean;
   connectTimeout: number | null;
   killSwitch: boolean;
   absoluteMode: boolean;
@@ -67,6 +71,8 @@ export type Settings = {
   iranDirect: boolean;
   blockAds: boolean;
   blockQuic: boolean;
+  /** Split the TLS handshake with the server into small pieces. */
+  fragment: boolean;
   split: SplitTunnel;
   remoteDns: string;
   ipv6: boolean;
@@ -226,6 +232,24 @@ export type LineReport = {
 
 export type LogPage = { lines: string[]; next: number; kept: number };
 export type DelayResult = { id: string; ms: number | null };
+/** `qr` is a path of dark squares on a `size` × `size` grid, or null when the link is too long for one. */
+export type ShareLink = { link: string; qr: { size: number; path: string } | null };
+export type SavedBackup = { path: string; groups: number; servers: number };
+export type BackupSummary = { createdAt: number; appVersion: string; groups: number; servers: number };
+
+/** Download sizes of the detailed test in MB; must match `servertest::SIZES`. */
+export const SPEED_SIZES = [5, 10, 25];
+
+/** Progress of one server in the detailed test. */
+export type ServerTest = {
+  id: string;
+  /** "waiting" is for its turn to download. */
+  stage: "measuring" | "waiting" | "downloading" | "done";
+  /** Milliseconds; `first` includes connecting. */
+  quality: { first: number | null; latency: number | null; jitter: number | null; sent: number; answered: number } | null;
+  /** Bytes per second. */
+  speed: number | null;
+};
 export type SubscriptionResult = { groupId: string; count: number; skipped: number };
 
 /** Error text the backend returns when the chosen options need administrator rights. */
@@ -273,7 +297,8 @@ export const api = {
   /** Returns the settings as saved (split tunnel entries cleaned up). */
   updateSettings: (patch: Partial<Settings>) => backend.call<Settings>("update_settings", { patch }),
   runningApps: () => backend.call<RunningApp[]>("running_apps"),
-  connect: (id: string) => backend.call<Session>("connect", { id }),
+  /** `pick`: the user pressed connect, so the "pick the fastest" setting may choose another server. */
+  connect: (id: string, pick = false) => backend.call<Session>("connect", { id, pick }),
   disconnect: () => backend.call<void>("disconnect"),
   status: () => backend.call<Status>("status"),
   checkConnection: () => backend.call<Health>("check_connection"),
@@ -286,6 +311,16 @@ export const api = {
   getLogs: (since?: number) => backend.call<LogPage>("get_logs", { since }),
   clearLogs: () => backend.call<void>("clear_logs"),
   testDelays: (ids: string[] = []) => backend.call<void>("test_delays", { ids }),
+  /** Results arrive as `server-test` events; returns when the test is over or stopped. */
+  testServers: (ids: string[], megabytes: number) => backend.call<void>("test_servers", { ids, megabytes }),
+  stopServerTest: () => backend.call<void>("stop_server_test"),
+  shareProfile: (id: string) => backend.call<ShareLink>("share_profile", { id }),
+  /** The text of every QR code on the screen (Windows). Hides the window for a moment. */
+  scanScreen: () => backend.call<string[]>("scan_screen"),
+  readQr: (width: number, height: number, pixels: string) => backend.call<string[]>("read_qr", { width, height, pixels }),
+  createBackup: (password: string, stamp: string) => backend.call<SavedBackup>("create_backup", { password, stamp }),
+  readBackup: (text: string, password: string) => backend.call<BackupSummary>("read_backup", { text, password }),
+  restoreBackup: (text: string, password: string) => backend.call<void>("restore_backup", { text, password }),
   about: () => backend.call<About>("about"),
   relaunchAsAdmin: () => backend.call<void>("relaunch_as_admin"),
   pingDns: (servers: string[]) => backend.call<(number | null)[]>("ping_dns", { servers }),

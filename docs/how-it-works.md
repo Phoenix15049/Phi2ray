@@ -103,9 +103,10 @@ the host's nftables chain. VM, container and bridge coverage depends on the host
   recent public DNS result or to system DNS. Absolute uses encrypted DNS through the current
   tunnel where available, or directly through fixed HTTPS resolvers under its firewall barrier.
   A healthy connection to the same authenticated profile can supply its current address during
-  the switch. If encrypted DNS is unavailable, Absolute tries the same profile's verified address
-  from the past 24 hours, a recent public address learned in ordinary mode, or an unexpired public
-  address in the Windows DNS cache. The cache lookup sends no DNS traffic. Only transports that
+  the switch. If encrypted DNS is unavailable, Absolute tries, in this order: the same profile's
+  verified address or one learned in ordinary mode, from the past 24 hours; an unexpired public
+  address in the Windows DNS cache; two more encrypted DNS servers, with more time; and the
+  remembered addresses again, up to 30 days old. The cache lookup sends no DNS traffic. Only transports that
   authenticate the server qualify for these cached addresses. From the server menu,
   **Absolute entry IP** accepts a provider-confirmed public IP without changing the hostname
   or port in the profile. Absolute checks the new connection through the protected probe
@@ -130,6 +131,11 @@ the host's nftables chain. VM, container and bridge coverage depends on the host
 - While connected, subscription updates and the DNS test always go through your server, even when
   the split tunnel would send other traffic directly.
 
+- *Pick the fastest* runs only when you press connect from idle, before anything is set up. If no
+  server answers, the selected one is used.
+- *TLS fragment* adds one `finalmask` entry to the Xray outbound, for TLS or REALITY over TCP. With
+  it off, the config is the same as if the option didn't exist, and Absolute always builds without it.
+
 ## Protecting the cores on Windows
 
 Phi2ray runs as admin there, so anyone able to swap a core would gain admin rights. The cores are
@@ -148,6 +154,21 @@ The elevated app also distrusts what a normal program could have changed for it:
   later by name come from System32 too.
 - **Its own file.** The running exe is held open so it can't be renamed and replaced. The
   Absolute recovery guard and the `phi2ray start` record only ever use that exact file.
+
+## Starting with Windows
+
+An admin app can't start from the usual startup list, so the setting registers a scheduled task
+that runs when you sign in. Only administrators can change the task. It runs a small program from
+`Program Files\Phi2ray`, which opens Phi2ray only if the exe is still exactly the one recorded
+there, so a swapped file never gets admin rights. Turning the setting off removes the task. On Linux it's an
+ordinary autostart entry.
+
+## Backup
+
+A backup holds your servers, groups and settings, encrypted with XChaCha20-Poly1305 under a key
+that Argon2id derives from your password. A changed file or a wrong password is refused, and
+restoring works only while disconnected. Settings tied to one computer (start with Windows, console
+control, Absolute) aren't taken from the file.
 
 ## Updates
 
@@ -186,7 +207,7 @@ trusts your own runtime folder, and the app checks that the caller is your accou
   DNS.
 - Anything addressed to your server's own IP. That's how the tunnel itself gets out; it only matters
   if your server sits behind a CDN address other sites share.
-- *Test* on the server list connects straight to each server, as every client does.
+- *Test*, the detailed test and *Pick the fastest* connect straight to each server, as every client does.
 
 ## Where things live
 

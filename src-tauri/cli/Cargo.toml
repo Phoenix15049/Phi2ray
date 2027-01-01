@@ -6,6 +6,7 @@ authors = ["M.R. Yadollahi"]
 license = "MIT"
 edition = "2021"
 publish = false
+default-run = "phi2ray"
 
 # Kept out of the app's workspace on purpose: the app embeds this program, so it's built first,
 # on its own (`npm run build:cli`).
@@ -14,6 +15,11 @@ publish = false
 [[bin]]
 name = "phi2ray"
 path = "src/main.rs"
+
+# Opens the app at sign-in on Windows, without a console window (see src/signin.rs).
+[[bin]]
+name = "phi2ray-signin"
+path = "src/signin.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

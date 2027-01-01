@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { About, ADMIN_REQUIRED, api, DEFAULT_GROUP, DelayResult, Group, LibraryKind, Mode, onEvent, Profile, Settings, Status, UpdateInfo } from "./api";
 import logo from "./assets/logo.svg";
+import { BackupDialog, RestoreDialog } from "./BackupDialogs";
 import { useDeck } from "./deck";
 import { DEFAULT_SETTINGS } from "./defaults";
 import { AddKind, AddSheet, GroupSheet, LibraryAction, LibraryDialog, looksLikeSubscription } from "./GroupSheets";
@@ -13,6 +14,8 @@ import { useReorder } from "./reorder";
 import { canDropImport, importFileError, looksLikeOpenNpv, looksLikeOpenvpn, readDroppedImport } from "./dropImport";
 import { Iris, Rays, RayState } from "./Rays";
 import { absoluteStatusLabel, modeOptions, SettingsSheet } from "./SettingsSheet";
+import { ServerTestDialog } from "./ServerTestDialog";
+import { ShareDialog } from "./ShareDialog";
 import { SplitSheet } from "./SplitSheet";
 import {
   countryName,
@@ -34,7 +37,7 @@ import {
 } from "./ui";
 
 type Phase = "idle" | "connecting" | "connected" | "reconnecting" | "disconnecting";
-type SheetName = "add" | "settings" | "split" | "info" | "logs" | "admin" | "group" | "quit" | "absolute" | "settings-absolute" | "library" | "update" | "intro" | null;
+type SheetName = "add" | "settings" | "split" | "info" | "logs" | "admin" | "group" | "quit" | "absolute" | "settings-absolute" | "library" | "update" | "intro" | "backup" | "restore" | "share" | "server-test" | null;
 type LibraryTarget = { kind: LibraryKind; id: string; name: string };
 type Toast = { id: number; kind: "info" | "error"; text: string };
 
@@ -50,6 +53,8 @@ const PHASE_LABEL: Record<Phase, StringKey> = {
 const LIVE_SETTINGS: (keyof Settings)[] = [
   "selected",
   "autoConnect",
+  "autostart",
+  "pickFastest",
   "connectTimeout",
   "absoluteBrowserLocation",
   "version",
@@ -113,6 +118,10 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<(LibraryTarget & { x: number; y: number; opener: HTMLElement; closing?: boolean }) | null>(null);
   const [libraryAction, setLibraryAction] = useState<(LibraryTarget & { action: LibraryAction; opener: HTMLElement }) | null>(null);
+  /** What the share and server test dialogs were opened for. */
+  const [subject, setSubject] = useState<(LibraryTarget & { opener: HTMLElement }) | null>(null);
+  /** The backend is looking for the fastest server before connecting. */
+  const [picking, setPicking] = useState(false);
   const [dropOver, setDropOver] = useState(false);
   const [sheet, setSheet] = useState<SheetName>(null);
   const absoluteOpener = useRef<HTMLElement | null>(null);
@@ -204,18 +213,20 @@ export default function App() {
   );
 
   const connect = useCallback(
-    async (id: string) => {
+    async (id: string, pick = false) => {
       setPending("connecting");
       try {
-        const s = await api.connect(id);
+        const s = await api.connect(id, pick);
         hadSession.current = true;
         setStatus((st) => ({ ...st, session: s, blocked: false }));
-        setSettings((st) => ({ ...st, selected: id }));
+        // With "pick the fastest" it may be another server than the one asked for.
+        setSettings((st) => ({ ...st, selected: s.profileId }));
         setNeedsReconnect(false);
       } catch (e) {
         handleConnectError(e);
       } finally {
         setPending(null);
+        setPicking(false);
         refreshStatus().catch(() => {});
       }
     },
@@ -256,6 +267,7 @@ export default function App() {
 
     const offs = [
       onEvent<DelayResult>("delay", (r) => setDelays((d) => ({ ...d, [r.id]: r.ms }))),
+      onEvent<boolean>("picking", setPicking),
       onEvent("groups-changed", () => reload().catch(() => {})),
       onEvent("state-changed", () => {
         hadSession.current = false;
@@ -437,7 +449,7 @@ export default function App() {
     if (busy) return;
     if (live) return disconnect();
     const id = profiles.find((p) => p.id === settings.selected)?.id ?? profiles[0]?.id;
-    return id ? connect(id) : openAdd();
+    return id ? connect(id, true) : openAdd();
   };
 
   const select = async (id: string) => {
@@ -732,6 +744,11 @@ export default function App() {
     const index = siblings.findIndex((item) => item.id === menu.id);
     if (index < 0) return [];
     const autoOrder = menu.kind === "profile" && groups.some((g) => g.id === profile?.groupId && g.sortByDelay);
+    const open = (name: "share" | "server-test") => () => {
+      if (name === "server-test" && (settings.absoluteMode || status.absolute.error)) return toast("info", t("absoluteDelayUnavailable"));
+      setSubject(menu);
+      setSheet(name);
+    };
     const move = (earlier: boolean) => () => { void changeLibrary(() => api.moveLibraryItem(menu.kind, menu.id, earlier)); };
     const actions: MenuAction[] = [{ label: t("renameItem"), icon: Icon.edit(), run: confirm("rename") }];
     if (menu.kind === "group" && targetedGroup) {
@@ -739,11 +756,13 @@ export default function App() {
       if (targetedGroup.subscription) actions.push({ label: t("updateNow"), icon: Icon.refresh(), run: () => void updateSubscription(menu.id), disabled: !!updating });
       actions.push(
         { label: t("test"), icon: Icon.bolt(), run: () => void testProfiles(ids), disabled: testing || !ids.length },
+        { label: t("serverTestMenu"), icon: Icon.pulse(), run: open("server-test"), disabled: testing || !ids.length },
         { label: t(targetedGroup.sortByDelay ? "manualOrder" : "sortByDelay"), icon: Icon.sort(), run: () => void changeLibrary(() => api.setGroupSort(menu.id, !targetedGroup.sortByDelay)) },
       );
     } else if (profile) {
       actions.push(
         { label: t("testOne"), icon: Icon.bolt(), run: () => void testProfiles([profile.id]), disabled: testing },
+        { label: t("serverTestMenu"), icon: Icon.pulse(), run: open("server-test"), disabled: testing },
         { label: t(profile.starred ? "unstarItem" : "starItem"), icon: Icon.star(profile.starred), run: () => void changeLibrary(() => api.updateProfile(profile.id, { starred: !profile.starred })) },
       );
       if (status.absoluteSupported && !profile.insecure && !["openvpn", "singbox"].includes(profile.protocol)
@@ -751,6 +770,7 @@ export default function App() {
         actions.push({ label: t("absoluteEntryIp"), icon: Icon.globe(), run: confirm("absoluteIp"), disabled: busy });
       }
     }
+    if (profile) actions.push({ label: t("shareServer"), icon: Icon.qr(), run: open("share") });
     actions.push(
       { label: t("exportConfigs"), icon: Icon.copy(), run: confirm("export"), disabled: menu.kind === "group" && !counts[menu.id] },
       { label: t(menu.kind === "group" ? "moveEarlier" : "moveUp"), icon: Icon.up(), run: move(true), disabled: autoOrder || index === 0 },
@@ -778,7 +798,7 @@ export default function App() {
     ));
   }, [logs]);
 
-  const word = absoluteWaiting ? t("absoluteWaiting") : blocked ? t("blockedTitle") : unhealthy ? t("noInternet") : t(PHASE_LABEL[phase]);
+  const word = absoluteWaiting ? t("absoluteWaiting") : blocked ? t("blockedTitle") : unhealthy ? t("noInternet") : phase === "connecting" && picking ? t("findingFastest") : t(PHASE_LABEL[phase]);
   const serverName = selected ? selected.name : t("noServerSelected");
   const powerLabel = live ? t("disconnect") : t("connect");
   const absolutePhase = status.absolute.error ? "error" : settings.absoluteMode ? status.absolute.phase : "off";
@@ -1223,7 +1243,7 @@ export default function App() {
           </div>
         </section>
 
-        <Presence show={sheet === "settings" || sheet === "split" || sheet === "settings-absolute"}>
+        <Presence show={sheet === "settings" || sheet === "split" || sheet === "settings-absolute" || sheet === "backup" || sheet === "restore"}>
           <SettingsSheet
             settings={settings}
             status={status}
@@ -1237,12 +1257,14 @@ export default function App() {
             onIntro={() => setSheet("intro")}
             busy={busy}
             needsReconnect={needsReconnect && live}
-            covered={sheet === "split" || sheet === "settings-absolute"}
+            covered={sheet === "split" || sheet === "settings-absolute" || sheet === "backup" || sheet === "restore"}
             onChange={changeSettings}
             onAbsoluteToggle={() => openAbsolute(true)}
             onModeChange={changeMode}
             onReconnect={() => settings.selected && connect(settings.selected)}
             onOpenSplit={() => setSheet("split")}
+            onBackup={() => setSheet("backup")}
+            onRestore={() => setSheet("restore")}
             onClose={() => setSheet(null)}
           />
         </Presence>
@@ -1258,6 +1280,33 @@ export default function App() {
             }}
             onBack={() => setSheet("settings")}
           />
+        </Presence>
+
+        <Presence show={sheet === "backup"}>
+          <BackupDialog onCopy={copy} onClose={() => setSheet("settings")} />
+        </Presence>
+
+        <Presence show={sheet === "restore"}>
+          <RestoreDialog language={settings.language}
+            unavailable={live || busy || status.blocked ? t("backupDisconnectFirst") : settings.absoluteMode || status.absolute.error ? t("backupAbsoluteFirst") : null}
+            onRestored={async () => {
+              const state = await reload();
+              setDelays({});
+              setActiveGroup(state.profiles.find((p) => p.id === state.settings.selected)?.groupId ?? DEFAULT_GROUP);
+              setSheet("settings");
+              toast("info", makeT(state.settings.language)("backupRestored", { n: state.profiles.length }));
+            }}
+            onClose={() => setSheet("settings")} />
+        </Presence>
+
+        <Presence show={sheet === "share"}>
+          {subject && <ShareDialog key={subject.id} id={subject.id} name={subject.name} opener={subject.opener} onCopy={copy} onClose={() => setSheet(null)} />}
+        </Presence>
+
+        <Presence show={sheet === "server-test"}>
+          {subject && <ServerTestDialog key={subject.id} name={subject.name} opener={subject.opener} live={live}
+            servers={profiles.filter((p) => subject.kind === "group" ? p.groupId === subject.id : p.id === subject.id)}
+            onError={(message) => toast("error", message)} onClose={() => setSheet(null)} />}
         </Presence>
 
         <Presence show={sheet === "info"}>
@@ -1399,6 +1448,7 @@ export default function App() {
             initialKind={addPreset.kind}
             initialText={addPreset.text}
             dropped={addPreset.dropped}
+            canScanScreen={status.absoluteSupported}
             groups={groups}
             defaultGroupId={activeGroup}
             onAddLinks={addLinks}

@@ -126,7 +126,8 @@ fn toggle_connection(app: &AppHandle) {
         } else {
             let selected = state.store.lock().unwrap().settings.selected.clone();
             let result = match selected {
-                Some(id) => connection::connect(&app, &state, &id).map(drop),
+                Some(id) => crate::fastest::choose(&app, &state, &id)
+                    .and_then(|id| connection::connect(&app, &state, &id)).map(drop),
                 None => Err("Add a server first.".to_string()),
             };
             if let Err(e) = result {

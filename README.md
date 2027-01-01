@@ -273,6 +273,11 @@ as-is.
 - **Drop counter**: a badge counts drops that came back by themselves; hover for the times.
 - **A real server test**: it sends a request through each server, so a server that's up but not
   working shows as failed. Unsafe servers get a small ⚠.
+- **Detailed test**: a separate page that measures one server or a whole group: delay, jitter, how
+  many requests succeed and, if you ask for it, download speed.
+- **Pick the fastest** (off by default): pressing connect first tests the servers in the selected
+  one's group and uses the quickest. It never switches servers while you're connected.
+- **Copy link, QR code, and reading a QR** from the screen or a picture.
 - **Connection timeout**: Automatic by default, or 5–120 seconds of required success before
   your apps' routes open.
 - **Split tunnel**: let some apps or sites skip the VPN, or send only the ones you choose through
@@ -285,6 +290,11 @@ as-is.
   own connection instead: IP, provider, latency, jitter and rough packet loss.
 - **Usage log** (Settings): 30 days of connections with time and data per server, kept only on your
   computer.
+- **Backup** (Settings): servers, groups and settings in one file, encrypted with a password you choose.
+- **Start with Windows** (off by default): opens Phi2ray after you sign in. It connects only if
+  *Connect on launch* is on too.
+- **TLS fragment** (off by default): sends the start of each TLS connection to your server in small
+  pieces, for networks that block servers by the name in it. Absolute doesn't use it.
 - **Updates**: a check when Phi2ray opens and once a day after that; one-click verified update on
   Windows.
 - The two rays on the main screen are your download and upload, moving with your real traffic.

@@ -58,6 +58,12 @@ pub struct Settings {
     pub mode: Mode,
     pub selected: Option<String>,
     pub auto_connect: bool,
+    /// Open Phi2ray in the tray at sign-in (`autostart.rs`).
+    pub autostart: bool,
+    /// Pressing connect first tests the selected server's group and takes the fastest one.
+    pub pick_fastest: bool,
+    /// Sends the start of each TLS connection to the server in small pieces. Ignored in Absolute.
+    pub fragment: bool,
     /// Seconds to wait for the initial server probe; None keeps automatic health checks.
     pub connect_timeout: Option<u16>,
 
@@ -121,6 +127,9 @@ impl Default for Settings {
             mode: Mode::Tun,
             selected: None,
             auto_connect: false,
+            autostart: false,
+            pick_fastest: false,
+            fragment: false,
             connect_timeout: None,
             kill_switch: true,
             absolute_mode: false,
@@ -199,11 +208,11 @@ impl Settings {
         }
         self.split.clone().normalize()?;
         crate::tun::dns_server(&self.remote_dns)?;
-        crate::delay::TestTarget::parse(&self.test_url)?;
+        crate::delay::TestTarget::parse(&self.test_url, false)?;
         Ok(())
     }
 
-    fn migrate(&mut self) {
+    pub(crate) fn migrate(&mut self) {
         if self.version < 1 {
             // "Iranian sites direct" used to be on by default; it is now opt-in.
             self.iran_direct = false;
@@ -284,13 +293,13 @@ impl Store {
         }
     }
 
-    fn fresh() -> Self {
+    pub(crate) fn fresh() -> Self {
         Self { groups: vec![Group::default_group()], ..Self::default() }
     }
 
     /// Makes sure the default group exists and every server belongs to an existing group
     /// (stores from before groups existed have none).
-    fn repair_groups(&mut self) {
+    pub(crate) fn repair_groups(&mut self) {
         if !self.groups.iter().any(|g| g.id == DEFAULT_GROUP) {
             self.groups.insert(0, Group::default_group());
         }

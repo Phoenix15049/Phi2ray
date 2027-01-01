@@ -113,6 +113,7 @@ let session: Session | null =
         outageCount: params.has("drops") ? 3 : 0,
       }
     : null;
+let serverTest = 0;
 const logs: string[] = [];
 /** Lines ever logged, like the backend's numbering: a clear keeps counting. */
 let logTotal = 0;
@@ -259,7 +260,14 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
       { name: "Discord.exe", path: "C:\\Users\\you\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe" },
     ];
   },
-  connect: async ({ id }) => {
+  connect: async ({ id, pick }) => {
+    if (pick && settings.pickFastest && !settings.absoluteMode) {
+      emit("picking", true);
+      await wait(1500);
+      const group = profiles.find((p) => p.id === id)?.groupId;
+      id = profiles.filter((p) => p.groupId === group).pop()?.id ?? id;
+      emit("picking", false);
+    }
     if (settings.absoluteMode && profiles.find((p) => p.id === id)?.insecure) throw "Absolute requires an encrypted connection with verified security.";
     await wait(900);
     const port = () => 49152 + Math.floor(Math.random() * 10000);
@@ -415,6 +423,60 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
     await wait(1500);
     throw "Updates can't be installed in the preview.";
   },
+  test_servers: async ({ ids, megabytes }) => {
+    const run = ++serverTest;
+    const step = (id: string, stage: string, quality: unknown = null, speed: number | null = null) => {
+      if (run === serverTest) emit("server-test", { id, stage, quality, speed });
+    };
+    const alive: [string, unknown][] = [];
+    for (const [i, id] of (ids as string[]).entries()) {
+      if (run !== serverTest) return;
+      step(id, "measuring");
+      await wait(500);
+      const dead = i % 5 === 3;
+      const first = 380 + ((i * 197) % 900);
+      const quality = dead ? { first: null, latency: null, jitter: null, sent: 2, answered: 0 }
+        : { first, latency: Math.round(first / 3), jitter: 3 + ((i * 11) % 40), sent: 10, answered: i % 4 === 2 ? 9 : 10 };
+      step(id, megabytes && !dead ? "waiting" : "done", quality);
+      if (!dead) alive.push([id, quality]);
+    }
+    if (megabytes) for (const [i, [id, quality]] of alive.entries()) {
+      if (run !== serverTest) return;
+      step(id, "downloading", quality);
+      await wait(700);
+      step(id, "done", quality, i % 4 === 3 ? null : 900_000 + i * 1_350_000);
+    }
+  },
+  stop_server_test: () => {
+    serverTest++;
+  },
+  share_profile: async ({ id }) => {
+    await wait(150);
+    const p = profiles.find((x) => x.id === id);
+    if (p?.protocol === "shadowsocks") throw "This server uses options a share link can't carry. Copy its configuration JSON instead.";
+    // Not a readable code, only something that looks like one.
+    let path = "";
+    for (let y = 4; y < 49; y++) for (let x = 4; x < 49; x++) if ((x * 7 + y * 13 + x * y) % 5 < 2) path += `M${x} ${y}h1v1h-1z`;
+    return { link: `${p?.protocol}://demo@${p?.address}:443#Demo`, qr: { size: 53, path } };
+  },
+  scan_screen: async () => {
+    await wait(700);
+    return params.has("noqr") ? [] : ["vless://demo@server.example.com:443?security=tls&type=ws#From%20QR"];
+  },
+  read_qr: async () => {
+    await wait(200);
+    return params.has("noqr") ? [] : ["vless://demo@server.example.com:443?security=tls&type=ws#From%20picture"];
+  },
+  create_backup: async ({ stamp }) => {
+    await wait(700);
+    return { path: `C:\\Users\\you\\Downloads\\phi2ray-backup-${stamp}.phi2ray`, groups: groups.length, servers: profiles.length };
+  },
+  read_backup: async ({ password }) => {
+    await wait(600);
+    if (password === "wrong") throw "The password is wrong, or the file is damaged.";
+    return { createdAt: Date.now() - 86_400_000, appVersion: "0.2.5", groups: groups.length, servers: profiles.length };
+  },
+  restore_backup: () => wait(600),
   test_delays: async ({ ids }) => {
     const targets = ids.length ? profiles.filter((p) => ids.includes(p.id)) : profiles;
     await Promise.all(

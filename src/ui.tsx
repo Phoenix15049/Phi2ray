@@ -137,6 +137,16 @@ export const Icon = {
   layers: () => svg(<path d="m12 3 9 5-9 5-9-5zM3 13l9 5 9-5" />),
   ruler: () => svg(<path d="M4 16 16 4l4 4L8 20zM8 12l2 2M11 9l2 2M14 6l2 2" />),
   hash: () => svg(<path d="M5 9h15M4 15h15M10 3 8 21M16 3l-2 18" />),
+  scissors: () =>
+    svg(
+      <>
+        <circle cx="6" cy="6" r="2.5" />
+        <circle cx="6" cy="18" r="2.5" />
+        <path d="M8 7.5 20 17M8 16.5 20 7" />
+      </>,
+    ),
+  archive: () => svg(<path d="M4 8v11a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8M3 4h18v4H3zM10 12h4" />),
+  qr: () => svg(<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M20 18v2h-2M14 20h.01" />, 16),
   pulse: () => svg(<path d="M3 12h4l3-8 4 16 3-8h4" />),
   chart: () => svg(<path d="M5 20v-8M10 20V5M15 20v-6M20 20V9" />),
   list: () => svg(<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" />),
