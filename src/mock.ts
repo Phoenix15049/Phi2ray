@@ -143,8 +143,8 @@ const mockStatus = () => ({
 const updateInfo = () => {
   const newer = params.has("update");
   return {
-    current: "0.2.5",
-    latest: newer ? "0.2.6" : "0.2.5",
+    current: "0.2.6",
+    latest: newer ? "0.2.7" : "0.2.6",
     newer,
     page: "https://github.com/Phoenix15049/Phi2ray/releases/tag/v0.2.6",
     notes: "",
@@ -474,7 +474,7 @@ const handlers: Record<string, (args: Record<string, any>) => unknown> = {
   read_backup: async ({ password }) => {
     await wait(600);
     if (password === "wrong") throw "The password is wrong, or the file is damaged.";
-    return { createdAt: Date.now() - 86_400_000, appVersion: "0.2.5", groups: groups.length, servers: profiles.length };
+    return { createdAt: Date.now() - 86_400_000, appVersion: "0.2.6", groups: groups.length, servers: profiles.length };
   },
   restore_backup: () => wait(600),
   test_delays: async ({ ids }) => {

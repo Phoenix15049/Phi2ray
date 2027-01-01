@@ -36,7 +36,7 @@ between that sets them up safely, watches them, and stays out of your way.
 ## Contents
 
 - [Why I made it](#why-i-made-it)
-- [What's new in 0.2.5](#whats-new-in-025)
+- [What's new in 0.2.6](#whats-new-in-026)
 - [Install](#install)
 - [First steps](#first-steps)
 - [Supported configurations](#supported-configurations)
@@ -55,29 +55,27 @@ many options that I was never sure what I'd turned on. Others looked simple but 
 comfortable with: a SOCKS port open on `1080` for any program to find, DNS going straight to my ISP,
 and a few seconds of leaking every time the connection hiccuped. So I wrote my own.
 
-## What's new in 0.2.5
+## What's new in 0.2.6
 
 **New**
 
-- **Introduction.** The first launch shows four short pages: what Phi2ray is, how to add a server,
-  how to connect, and what happens when the connection drops. *Settings → About* shows it again.
-- **Get update, on the main screen.** Phi2ray looks for a new release each time it opens, and a
-  button appears when there is one. On Windows it downloads the release, verifies it, puts it in
-  place and restarts; elsewhere it opens the release page.
-- **Your own connection.** While disconnected, the globe shows your current IP and provider, with
-  latency, jitter and rough packet loss.
-- **Usage log.** Settings keep 30 days of connections with time and data per server, only on your
-  computer.
-- **Tray button** next to minimize, a ping button for each server, and a question before switching
-  servers while connected.
+- **Backup and restore.** Servers, groups and settings in one file, encrypted with your password.
+- **Copy link and QR code** for each server, and reading a QR from the screen or a picture.
+- **Detailed test.** Delay, jitter, success rate and, if you want, download speed, for one server or
+  a whole group.
+
+**New, off until you turn it on**
+
+- **Pick the fastest.** Pressing connect tests the selected server's group and uses the quickest.
+  It never switches while you're connected.
+- **Start with Windows.** Opens Phi2ray after you sign in.
+- **TLS fragment**, for networks that block servers by the name in the TLS handshake.
 
 **Fixed**
 
-- WireGuard DNS goes through the tunnel.
-- A test URL that stops answering no longer counts as a dropped connection while traffic still
-  gets through.
-- The exit IP and country come back after every automatic restart.
-- Pressing connect no longer waits for an update download to finish.
+- Absolute no longer fails as easily with "Cannot resolve server" on networks that block the
+  best-known encrypted DNS servers: it tries more of them, then addresses it already knows.
+- Security updates for the D-Bus libraries used on Linux.
 
 Earlier versions are described on the [releases page](https://github.com/Phoenix15049/Phi2ray/releases).
 
@@ -403,8 +401,8 @@ Releases are built only by GitHub Actions, from a version tag.
 5. **Tag the release** from that same commit:
 
    ```bash
-   git tag -a v0.2.5 -m "Phi2ray 0.2.5"
-   git push origin refs/tags/v0.2.5
+   git tag -a v0.2.6 -m "Phi2ray 0.2.6"
+   git push origin refs/tags/v0.2.6
    ```
 
 6. **Publish.** When the tagged run succeeds, open **Releases**, review the draft (the Windows
@@ -415,9 +413,9 @@ Keep the Windows file name `Phi2ray-<version>-windows-x64.exe`: the in-app updat
 exactly that asset and its GitHub digest.
 
 If a failed run already used the tag and nothing was published, check what the remote tag points
-to with `git ls-remote origin "refs/tags/v0.2.5*"`. From the corrected commit, recreate the tag
-with `git tag -fa v0.2.5 -m "Phi2ray 0.2.5"` and push it with
-`git push --force-with-lease=refs/tags/v0.2.5:OLD_TAG_OBJECT origin refs/tags/v0.2.5`, replacing
+to with `git ls-remote origin "refs/tags/v0.2.6*"`. From the corrected commit, recreate the tag
+with `git tag -fa v0.2.6 -m "Phi2ray 0.2.6"` and push it with
+`git push --force-with-lease=refs/tags/v0.2.6:OLD_TAG_OBJECT origin refs/tags/v0.2.6`, replacing
 `OLD_TAG_OBJECT` with the hash from the row without `^{}`. Re-running the old workflow would build
 the old commit.
 
@@ -432,7 +430,7 @@ build attestation:
 gh attestation verify <file> -R Phoenix15049/Phi2ray
 ```
 
-For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.5-windows-x64.exe`
+For a release announced as signed, run `Get-AuthenticodeSignature .\Phi2ray-0.2.6-windows-x64.exe`
 in PowerShell, check for `Valid`, and compare the certificate's subject with the expected publisher.
 
 ## Things people ask
